@@ -37,9 +37,31 @@ cargo test  --no-default-features --features precision-mixed  -p soil_core --lib
 cargo doc --no-deps --workspace --no-default-features --features precision-double                         # exit 0
 ```
 
-Toolchain: `rustc`/`cargo` 1.96.1, Open MPI 5.0.10, `grass` git `becbc61e`.
-Anything marked **committed** was read from a checked-in figure, CSV or README
-and was *not* reproduced, because its executable no longer builds.
+Toolchain: `rustc`/`cargo` 1.96.1 (`31fca3adb`, 2026-06-26), Open MPI 5.0.10,
+`grass` git `becbc61ec714c1923986815d22b2779a46a9507f`. Anything marked
+**committed** was read from a checked-in figure, CSV or README and was *not*
+reproduced, because its executable no longer builds.
+
+The whole command set was then **run a second time, independently, on the same
+day** (queue job `6031`: 44 commands, each exit code captured by the calling
+shell rather than through a pipe). All 44 exit codes and every printed gate
+number reproduced exactly. Two un-gated wall-clock numbers moved, as a
+single-sample timing on a shared box should: the `neighbor_hot_path` scalar/SIMD
+build times and the `particle_store_facade` receive measurement. Both are
+recorded below with both runs' values, precisely so that nobody mistakes them
+for gates.
+
+**Scope of this inventory.** Everything this repository can gate is listed in
+one of these two documents: 17 example directories (16 registered `[[example]]`
+entries plus `particleswith_queries`, which drives `cargo test` instead of a
+`main.rs`), 17 per-example `README.md` files, 13 `sweep.py` drivers, 204 tests
+across six crates (203 lib tests plus
+`crates/soil_core/tests/query_hot_loop.rs`), the three `precision-*` feature
+modes, and the documentation build. SOIL has **no** `validation/` directory and
+**no** `validation/manifest.toml`: unlike `dirt`, whose
+`examples/ci_validation.py` enumerates its benches, SOIL has no
+machine-readable manifest of its own gates. That is part of why four of them
+could stop compiling unnoticed.
 
 ## Status at a glance
 
@@ -144,9 +166,35 @@ construction but their reproducibility is never asserted.
 `Cargo.lock` is in `.gitignore`, and all five `grass_*` dependencies are declared
 as `git = "…", branch = "main"`. A checkout of this commit therefore resolves
 whatever `grass/main` points at on the day it is built; the numbers in these two
-documents were produced against `grass` `becbc61e`. Nothing in the repository
-records that revision, so a future reader cannot reproduce them exactly, and a
-`grass` change can turn a gate red without any commit to SOIL.
+documents were produced against `grass`
+`becbc61ec714c1923986815d22b2779a46a9507f` (confirmed from the `Cargo.lock` the
+build generated locally; the file itself is not committed). Nothing in the
+repository records that revision, so a future reader cannot reproduce these
+numbers exactly, and a `grass` change can turn a gate red without any commit to
+SOIL.
+
+### Committed reference data sits in a gitignored path
+
+`.gitignore:10` excludes `**/data/` and `.gitignore:11` excludes `*.csv`, yet
+two CSVs are tracked inside it:
+`examples/virial_thermo_crossrank/data/reference.csv` — the *analytic reference
+tensor* for the one MPI validation that still runs — and
+`examples/neighbor_comm_profile/data/profile_summary.csv`. Both exist only
+because they were force-added; `git check-ignore --no-index` confirms the
+pattern matches them. Every other `data/*.csv` a sweep writes
+(`atomdata_row_contract`, `particle_store_facade`, `particleswith_queries`,
+`neighbor_hot_path`) is untracked and invisible to `git status`.
+
+- **Honest read:** the exposure is narrower than it first looks, and the limit
+  was checked rather than assumed: for a path already in the index, tracking
+  wins — appending a line to `reference.csv` does appear as ` M` in
+  `git status`, and `git clean` never removes tracked files. What remains is a
+  real trap for *new* data: any reference input a future benchmark adds under a
+  `data/` directory needs `git add -f`, so a goal can commit its driver and its
+  plot while silently omitting the reference it is gated against, with nothing
+  in `git status` to warn it. It is also why every sweep-generated CSV in this
+  repository is invisible to review, while `plots/*.png` are tracked normally
+  and the `neighbor_hot_path` plot *does* show as dirty after a run.
 
 ---
 
@@ -301,9 +349,11 @@ stream with a trailing field to fail as one batch and restore the original rows.
 - **Current result (run):** `framed_multi_record_parity expected=64 observed=64`,
   `trailing_payload_rollback expected=64 observed=64`,
   `facade_comm_measurement expected=2560 observed=2560 elapsed_ns=50184`;
-  exit **0**.
+  exit **0**. The re-run reproduced all three counts exactly, with
+  `elapsed_ns=49843`.
 - **Honest read:** a real transactional-boundary test. The timing row is a
-  single-sample measurement with no band, so it is a record, not a gate.
+  single-sample measurement with no band, so it is a record, not a gate — the
+  0.7% difference between the two runs above is what that record is worth.
 
 ![ParticleStore facade validation](particle_store_facade/plots/particle_store_facade.png)
 
@@ -357,15 +407,20 @@ fails on any pair-set difference.
 
 - **Pass band:** exact pair-set equality in every case (`pairs_match=true`).
 - **Current result (run):** `uniform_18` 5832 atoms / 16524 pairs and
-  `polydisperse_18` 5832 atoms / 4813 pairs, both `pairs_match=true`;
-  measured build times `571851`/`620847 ns` (speedup `0.921`) and
-  `1034899`/`1032468 ns` (speedup `1.002`); exit **0**.
+  `polydisperse_18` 5832 atoms / 4813 pairs, both `pairs_match=true`, and both
+  pair counts identical across the two runs; exit **0** each time. The un-gated
+  build times differ between runs, as expected: `571851`/`620847 ns`
+  (speedup `0.921`) and `1034899`/`1032468 ns` (speedup `1.002`) in the first
+  run; `526272`/`587988 ns` (speedup `0.895`) and `963148`/`968804 ns`
+  (speedup `0.994`) in the re-run.
 - **Honest read:** the correctness gate is exact and is the right one. The timing
   numbers are not a gate and are currently unflattering — the SIMD-requested path
-  is 8% *slower* than scalar on the uniform case on this machine, which the
-  committed figure shows but neither README states as a finding. Note also that
-  regenerating the figure changes committed bytes on every run, so the plot is a
-  machine-specific artifact rather than a stable reference.
+  came out 8–11% *slower* than scalar on the uniform case in both runs, and
+  within noise of scalar on the polydisperse case, which the committed figure
+  shows but neither README states as a finding. Note also that regenerating the
+  figure changes committed bytes on every run, because the plot carries those
+  timings, so it is a machine-specific artifact rather than a stable reference;
+  the figure committed here is the first run's.
 
 ![neighbor distance kernel validation](neighbor_hot_path/plots/neighbor_hot_path.png)
 
@@ -403,10 +458,10 @@ communication counters for `sort_atoms_by_bin`, `borders`, `forward_comm`,
   `nlocal = 4096`; `mpi_x2` rank 0 `borders` `136095 ns` with `160` p2p messages
   and `348320` f64 words.
 - **Current result (run):** **BROKEN.** `cargo build --release --example
-  neighbor_comm_profile` exits **101** with three errors at `main.rs:382`,
-  `:383` (`E0070`, assignment to `nlocal()`/`natoms()`) and an
-  `E0596: cannot borrow data in an index of AtomColumn<[f64; 3]> as mutable`.
-  The sweep exits **101**.
+  neighbor_comm_profile` exits **101** with three errors: `E0070` (assignment to
+  `nlocal()`/`natoms()`) at `main.rs:382` and `:383`, and
+  `E0596: cannot borrow data in an index of AtomColumn<[f64; 3]> as mutable` at
+  `main.rs:229`. The sweep exits **101**.
 - **Honest read:** the committed CSV has no provenance in the repository — no
   machine, no date, no toolchain — so it cannot be compared with a new
   measurement even once the example is repaired. As a performance record it is
@@ -529,6 +584,13 @@ These are verification gaps; the scientific gaps are listed at the end of
 new band: it must restore the existing pass bands exactly as written, and record
 a FAIL honestly if a repaired gate does not meet its original band.
 
+One cross-reference, because it is a correctness finding rather than a missing
+benchmark and is easy to lose between the two documents: `cached_max_cutoff` and
+`ghost_cutoff` are computed only at `PostSetup`, so a case that creates its
+particles after `prepare()` silently searches `bin_size` instead of its declared
+cutoff. It is item 9 of [`VALIDATION.md`](VALIDATION.md)'s missing-validation
+list, with the evidence and its own `FOLLOWUP` line.
+
 **1. Four MPI validation examples do not compile.** Highest priority: these are
 existing gates with existing bands, and three of them are the only executable
 evidence for SOIL's parallel correctness claims.
@@ -584,3 +646,13 @@ measurement.
 documents is exactly reproducible and a `grass` change can break SOIL silently.
 
     FOLLOWUP: goal=soil-pin-grass-rev repo=soil track=code-health title="Make soil results reproducible: either commit Cargo.lock for the soil-bin root package or pin the grass_* workspace dependencies to a reviewed rev, and record the pinned revision in VERIFICATION.md so the numbers there can be reproduced"
+
+**10. Validation reference data lives in a gitignored directory.** The analytic
+reference for the only MPI validation that still runs
+(`examples/virial_thermo_crossrank/data/reference.csv`) is matched by
+`.gitignore:10` (`**/data/`) and is tracked only because it was force-added.
+Existing tracked files still diff normally, so this is not a present defect; the
+risk is that the next benchmark's reference input needs `git add -f` and is easy
+to leave out of the commit entirely.
+
+    FOLLOWUP: goal=soil-unignore-reference-data repo=soil track=code-health title="Stop gitignoring validation reference data: narrow .gitignore's **/data/ and *.csv rules, or move reference inputs to a reference/ directory that is not ignored, so examples/virial_thermo_crossrank/data/reference.csv and any future analytic reference is tracked without git add -f while sweep-generated CSVs stay ignored"

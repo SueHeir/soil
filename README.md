@@ -124,6 +124,15 @@ minimum `r = 2^(1/6)σ`, `U = -ε`.
 These checks validate substrate behavior. They do not validate an arbitrary
 particle method simply because it uses SOIL.
 
+Two ledgers record the evidence entry by entry, with the reference, the pass
+band, the current result and an honest statement of where each check is weak:
+
+- [`examples/VALIDATION.md`](examples/VALIDATION.md) — scientific validation
+  only: analytical, empirical, published, or cross-code references.
+- [`examples/VERIFICATION.md`](examples/VERIFICATION.md) — convergence,
+  reproducibility, MPI correctness, API contracts, and build/precision gates,
+  including the gates that are currently broken.
+
 SOIL is not:
 
 - a DEM, molecular-dynamics, SPH, or peridynamics model;

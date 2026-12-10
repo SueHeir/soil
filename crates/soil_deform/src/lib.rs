@@ -1,82 +1,12 @@
-//! Box deformation fix for SOIL.
+//! Box deformation fix (`[deform]`) for SOIL.
 //!
-//! Continuously modifies simulation box boundaries during a run, analogous to
-//! LAMMPS `fix deform`. Supports per-axis independent control with three styles,
-//! plus Lees–Edwards `xy` simple shear:
+//! Supports per-axis center-symmetric `erate` (`L0 * (1 + rate * dt * step)`),
+//! `vel` (`L0 + velocity * dt * step`), and `final` (linear ramp over the stage),
+//! plus periodic Lees–Edwards `xy` simple shear (`xy = { style = "erate", rate = γ̇ }`).
 //!
-//! - **erate** — engineering strain rate: `L(t) = L0 * (1 + rate * dt * step)`
-//! - **vel** — constant velocity on box faces: `L(t) = L0 + velocity * dt * step`
-//! - **final** — linear ramp to a target value over the run
-//! - **xy** — Lees–Edwards simple shear (see below)
-//!
-//! Atom positions are remapped proportionally (affine transformation) when the
-//! box changes, ensuring particles stay inside the domain.
-//!
-//! ## Center-symmetric, not one-sided
-//!
-//! For `erate` and `vel`, the box is resized **symmetrically about its center**:
-//! *both* faces move so the box center stays put. There is no single-platen mode
-//! here — `vel = v` moves each face by `v/2·dt·step`, not one face by `v·dt·step`.
-//! Use a `[[pin]]` group plus a velocity-driven wall in a physics tier if you
-//! need a genuinely one-sided platen.
-//!
-//! # Configuration
-//!
-//! ```toml
-//! [deform]
-//! # Constant engineering strain rate on z-axis (compression = negative)
-//! z = { style = "erate", rate = -0.001 }
-//!
-//! # Constant velocity on x-axis faces
-//! # x = { style = "vel", velocity = 0.01 }
-//!
-//! # Ramp y-axis to target bounds over the run
-//! # y = { style = "final", lo = 0.0, hi = 0.02 }
-//!
-//! # Lees–Edwards simple shear: tilt x (flow) as a function of y (gradient)
-//! # xy = { style = "erate", rate = 0.5 }   # shear-strain rate γ̇ (units 1/s)
-//!
-//! # Remap atom positions (default: true)
-//! remap = true
-//! ```
-//!
-//! # Lees–Edwards `xy` simple shear
-//!
-//! `xy = { style = "erate", rate = γ̇ }` drives the box into a **triclinic**
-//! (tilted) state to impose simple shear in the x (flow) direction as a function
-//! of y (gradient). Key facts:
-//!
-//! - `rate` is a **shear-strain rate** γ̇ (units 1/s), *not* a length rate. The
-//!   tilt grows as `xy(t) = γ̇·L_y·t` and the gradient-direction edge moves at
-//!   `Δv = γ̇·L_y`. Ghost copies wrapping the sheared y-face pick up that
-//!   streaming-velocity jump.
-//! - It **requires periodic x and y boundaries**; invalid setup is reported as
-//!   an actionable configuration error.
-//! - Only `style = "erate"` is supported for `xy`.
-//! - On the first shear step a linear streaming profile `v_x = γ̇·(y − y_center)`
-//!   is imposed once so the system starts near steady simple shear.
-//! - The tilt is box-flip-wrapped into `[−Lx/2, Lx/2]` so the ghost/stencil reach
-//!   stays bounded.
-//!
-//! # Scheduling
-//!
-//! The deform system runs at [`ParticleSimScheduleSet::PreInitialIntegration`], updating
-//! domain bounds and remapping atoms before the Verlet position update. Every box
-//! change sets `domain.bounds_changed` and clears the neighbor list's last-build
-//! positions, forcing a neighbor rebuild on the next step.
-//!
-//! # Multi-stage / time-origin semantics
-//!
-//! The `[deform]` config is **re-read at the start of every `[[run]]` stage**
-//! (the setup system runs at [`ScheduleSetupSet::PostSetup`]), so per-stage
-//! overrides take effect. At each stage boundary:
-//!
-//! - the current domain bounds are snapshotted as `lo_0`/`hi_0` (the deformation
-//!   origin), so strain is measured from the *start of the stage*, not the start
-//!   of the run;
-//! - the elapsed-step counter `step` is reset to 0;
-//! - a stage with **no** `[deform]` section clears all axes and the xy shear, so
-//!   deformation does not silently persist from a previous stage.
+//! Re-reads `[deform]` at [`ScheduleSetupSet::PostSetup`] each `[[run]]` stage (snapshotting
+//! `lo_0`/`hi_0`, resetting `step`, and clearing axes if omitted) and updates bounds at
+//! [`ParticleSimScheduleSet::PreInitialIntegration`].
 
 #![warn(missing_docs)]
 
@@ -90,111 +20,88 @@ use soil_core::{
 };
 use std::fmt;
 
-// ── TOML config structs ─────────────────────────────────────────────────────
+#[inline]
+fn real_to_f64(x: Real) -> f64 {
+    #[cfg(feature = "precision-double")]
+    {
+        x
+    }
+    #[cfg(not(feature = "precision-double"))]
+    {
+        f64::from(x)
+    }
+}
 
-/// Serde default for boolean fields that should be `true` when omitted.
 fn default_true() -> bool {
     true
 }
 
-/// Human-readable axis names indexed by dimension (0=x, 1=y, 2=z).
 const AXIS_NAMES: [&str; 3] = ["x", "y", "z"];
 
-/// Per-axis deformation definition parsed from TOML.
-///
-/// Each axis (`x`, `y`, `z`) can independently specify a deformation style.
-/// Only the fields relevant to the chosen style are required; unused fields
-/// should be omitted.
-///
-/// ```toml
-/// z = { style = "erate", rate = -0.001 }
-/// x = { style = "vel", velocity = 0.01 }
-/// y = { style = "final", lo = 0.0, hi = 0.02 }
-/// ```
+/// Per-axis `[deform]` TOML entry (`erate`, `vel`, or `final`).
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct AxisDeformDef {
     /// Deformation style: `"erate"`, `"vel"`, or `"final"`.
     pub style: String,
-    /// Engineering strain rate (required for `"erate"` style). Negative = compression.
+    /// Engineering strain rate (required for `"erate"`).
     #[serde(default)]
     pub rate: Option<f64>,
-    /// Constant velocity applied to box faces (required for `"vel"` style).
-    /// Positive = expansion, negative = compression.
+    /// Box-face velocity (required for `"vel"`).
     #[serde(default)]
     pub velocity: Option<f64>,
-    /// Target lower bound (required for `"final"` style).
+    /// Target lower bound (required for `"final"`).
     #[serde(default)]
     pub lo: Option<f64>,
-    /// Target upper bound (required for `"final"` style).
+    /// Target upper bound (required for `"final"`).
     #[serde(default)]
     pub hi: Option<f64>,
 }
 
 /// Top-level `[deform]` TOML configuration section.
-///
-/// Each axis can be independently controlled (or omitted to leave it unchanged).
-/// When `remap` is true (the default), atom positions are affinely scaled to
-/// follow the box deformation, preserving their relative positions within the
-/// domain.
-///
-/// # Example
-///
-/// ```toml
-/// [deform]
-/// z = { style = "erate", rate = -0.001 }  # uniaxial compression on z
-/// remap = true
-/// ```
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct DeformConfig {
-    /// X-axis deformation definition (omit to leave x unchanged).
+    /// X-axis deformation definition.
     #[serde(default)]
     pub x: Option<AxisDeformDef>,
-    /// Y-axis deformation definition (omit to leave y unchanged).
+    /// Y-axis deformation definition.
     #[serde(default)]
     pub y: Option<AxisDeformDef>,
-    /// Z-axis deformation definition (omit to leave z unchanged).
+    /// Z-axis deformation definition.
     #[serde(default)]
     pub z: Option<AxisDeformDef>,
-    /// xy-shear (Lees–Edwards simple shear) definition: tilts the box in the x
-    /// (flow) direction as a function of y (gradient). `xy = { style = "erate",
-    /// rate = γ̇ }` drives the tilt at engineering shear-strain rate γ̇ (units 1/s),
-    /// i.e. `xy(t) = γ̇·L_y·t`, with the streaming-velocity remap applied on
-    /// y-crossings. Requires periodic x and y. Omit for no shear.
+    /// Lees–Edwards `xy` simple shear definition (`style = "erate"`, requires periodic x and y).
     #[serde(default)]
     pub xy: Option<AxisDeformDef>,
-    /// Whether to remap atom positions proportionally when the box changes.
-    /// Default: `true`.
+    /// Whether to affinely remap local atom positions when box bounds change (default: `true`).
     #[serde(default = "default_true")]
     pub remap: bool,
 }
 
-// ── Runtime types ───────────────────────────────────────────────────────────
-
-/// Deformation style for a single axis.
+/// Runtime deformation mode for a single axis.
 #[derive(Clone, Debug)]
 pub enum DeformStyle {
-    /// Engineering strain rate: L(t) = L0 * (1 + rate * dt * step)
+    /// Engineering strain rate: `L(t) = L0 * (1 + rate * dt * step)`.
     Erate {
-        /// Engineering strain rate (per unit time).
+        /// Engineering strain rate (1 / time).
         rate: f64,
     },
-    /// Constant velocity on box faces: L(t) = L0 + velocity * dt * step
+    /// Constant face velocity: `L(t) = L0 + velocity * dt * step`.
     Vel {
-        /// Face velocity (length per unit time).
+        /// Combined face velocity (length / time).
         velocity: f64,
     },
-    /// Linear ramp to target lo/hi over the run duration.
+    /// Linear ramp to target bounds over the stage's total steps.
     Final {
-        /// Target lower box bound at the end of the run.
+        /// Target lower bound at the end of the stage.
         target_lo: f64,
-        /// Target upper box bound at the end of the run.
+        /// Target upper bound at the end of the stage.
         target_hi: f64,
     },
 }
 
-/// User-facing validation error for malformed `[deform]` configuration.
+/// Validation error for malformed `[deform]` configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeformConfigError {
     message: String,
@@ -216,62 +123,41 @@ impl fmt::Display for DeformConfigError {
 
 impl std::error::Error for DeformConfigError {}
 
-/// Per-axis deformation state.
+/// Per-axis runtime deformation state.
 #[derive(Clone, Debug)]
 pub struct AxisDeform {
-    /// How this axis deforms (strain rate, face velocity, or ramp-to-target).
+    /// Deformation style for this axis.
     pub style: DeformStyle,
-    /// Initial lower bound at start of deformation.
+    /// Stage-start lower bound.
     pub lo_0: f64,
-    /// Initial upper bound at start of deformation.
+    /// Stage-start upper bound.
     pub hi_0: f64,
 }
 
-/// Runtime resource holding the current deformation state for all axes.
-///
-/// Registered as a resource by [`DeformPlugin`]. The setup system reinitializes
-/// this each stage from the (possibly overridden) `[deform]` config, and the
-/// update system mutates `step` and domain bounds every timestep.
+/// Resource tracking active box deformation and Lees–Edwards shear state.
 pub struct DeformState {
-    /// Per-axis deform (`None` = axis not deforming). Indices: 0=x, 1=y, 2=z.
+    /// Per-axis deformation (`0=x`, `1=y`, `2=z`).
     pub axes: [Option<AxisDeform>; 3],
-    /// xy Lees–Edwards shear-strain rate γ̇ (`None` = no shear). When set, the box
-    /// is driven triclinic: `xy(t) = γ̇·L_y·t` (box-flip-wrapped to `[-Lx/2, Lx/2]`)
-    /// and the gradient-direction edge moves at `Δv = γ̇·L_y`.
+    /// Lees–Edwards `xy` shear-strain rate `γ̇` (`None` if disabled).
     pub shear_xy_rate: Option<f64>,
-    /// Whether the initial linear streaming profile `v_x = γ̇·(y − y_center)` has
-    /// been imposed on the local atoms (done once at the first shear step).
+    /// Whether the initial streaming profile `v_x = γ̇·(y - y_center)` has been applied.
     pub shear_initialized: bool,
-    /// Whether to remap atom positions affinely when the box changes.
+    /// Whether atom positions are affinely remapped on box changes.
     pub remap: bool,
-    /// Number of timesteps elapsed since the current stage's deformation started.
+    /// Elapsed timesteps in the current stage.
     pub step: usize,
-    /// Whether the deform state has been initialized with domain bounds.
+    /// Whether `lo_0`/`hi_0` have been snapshotted for the current stage.
     pub initialized: bool,
 }
 
 impl DeformState {
-    /// Returns `true` if at least one axis or the xy shear has an active definition.
+    /// Returns `true` if any axis or `xy` shear is active.
     pub fn has_any(&self) -> bool {
         self.axes.iter().any(|a| a.is_some()) || self.shear_xy_rate.is_some()
     }
 }
 
-// ── Plugin ──────────────────────────────────────────────────────────────────
-
-/// Plugin that enables simulation box deformation during a run.
-///
-/// Registers the [`DeformState`] resource and two systems:
-/// - **Setup** ([`ScheduleSetupSet::PostSetup`]): reads the `[deform]` config
-///   (including per-stage overrides) and initializes axis definitions.
-/// - **Update** ([`ParticleSimScheduleSet::PreInitialIntegration`]): applies the
-///   deformation each timestep before the Verlet position update.
-///
-/// Add this plugin to your app to enable `[deform]` TOML configuration:
-///
-/// ```ignore
-/// app.add_plugin(DeformPlugin);
-/// ```
+/// Plugin registering `[deform]` box deformation and Lees–Edwards shear systems.
 pub struct DeformPlugin;
 
 impl Plugin for DeformPlugin {
@@ -311,8 +197,6 @@ impl Plugin for DeformPlugin {
                     .map_err(|e| AppError::message(e.to_string()))?;
             }
         }
-        // Register a default (empty) DeformState. The setup system re-reads
-        // the merged stage-aware config each stage, so we don't parse axes here.
         Config::try_load::<DeformConfig>(app, "deform")
             .map_err(|e| AppError::message(e.to_string()))?;
 
@@ -331,20 +215,11 @@ fn install_deform(app: &mut App) {
         initialized: false,
     };
 
-    // Always register systems — the setup system reads per-stage config and
-    // populates axes (or clears them) accordingly. The update system early-
-    // returns when no axes are active.
     app.add_resource(state)
         .add_setup_system(setup_deform, ScheduleSetupSet::PostSetup)
         .add_update_system(apply_deform, ParticleSimScheduleSet::PreInitialIntegration);
 }
 
-/// Parse an optional axis definition from config into a runtime [`AxisDeform`].
-///
-/// Returns `None` if `def` is `None` (axis not configured). The `lo_0`/`hi_0`
-/// fields are initialized to zero here and filled in by the setup system once
-/// the current domain bounds are known.
-///
 fn parse_axis_def(
     def: &Option<AxisDeformDef>,
     axis_name: &str,
@@ -399,8 +274,6 @@ fn parse_axis_def(
     }))
 }
 
-/// Parse the `[deform] xy = { style = "erate", rate = γ̇ }` shear definition into a
-/// shear-strain rate. Returns `None` if no shear is configured.
 fn parse_shear_rate(def: &Option<AxisDeformDef>) -> Result<Option<f64>, DeformConfigError> {
     let Some(def) = def.as_ref() else {
         return Ok(None);
@@ -462,18 +335,12 @@ fn next_axis_bounds(
 
     let (new_lo, new_hi) = match &axis.style {
         DeformStyle::Erate { rate } => {
-            // L(t) = L0 * (1 + rate * dt * step)
-            // Symmetric expansion/contraction about center
-            let scale = 1.0 + rate * dt * step as f64;
-            let new_l = l0 * scale;
+            let new_l = l0 * (1.0 + rate * dt * step as f64);
             let center = (lo_0 + hi_0) * 0.5;
             (center - new_l * 0.5, center + new_l * 0.5)
         }
         DeformStyle::Vel { velocity } => {
-            // L(t) = L0 + velocity * dt * step
-            // Symmetric: each face moves by velocity/2 * dt * step
-            let delta = velocity * dt * step as f64;
-            let new_l = l0 + delta;
+            let new_l = l0 + velocity * dt * step as f64;
             let center = (lo_0 + hi_0) * 0.5;
             (center - new_l * 0.5, center + new_l * 0.5)
         }
@@ -481,16 +348,15 @@ fn next_axis_bounds(
             target_lo,
             target_hi,
         } => {
-            // Linear interpolation from initial to target
             let frac = if total_steps > 0 {
-                (step as f64) / (total_steps as f64)
+                ((step as f64) / (total_steps as f64)).min(1.0)
             } else {
                 1.0
             };
-            let frac = frac.min(1.0);
-            let new_lo = lo_0 + (target_lo - lo_0) * frac;
-            let new_hi = hi_0 + (target_hi - hi_0) * frac;
-            (new_lo, new_hi)
+            (
+                lo_0 + (target_lo - lo_0) * frac,
+                hi_0 + (target_hi - hi_0) * frac,
+            )
         }
     };
 
@@ -504,15 +370,11 @@ fn next_axis_bounds(
 }
 
 fn needs_stage_total_steps(state: &DeformState) -> bool {
-    state.axes.iter().flatten().any(|axis| {
-        matches!(
-            axis.style,
-            DeformStyle::Final {
-                target_lo: _,
-                target_hi: _
-            }
-        )
-    })
+    state
+        .axes
+        .iter()
+        .flatten()
+        .any(|axis| matches!(axis.style, DeformStyle::Final { .. }))
 }
 
 fn current_stage_total_steps(
@@ -542,24 +404,13 @@ fn current_stage_total_steps(
     Ok(run_state.cycle_remaining[stage_idx] as usize)
 }
 
-// ── Setup system ────────────────────────────────────────────────────────────
-
-/// Re-read deformation config from stage overrides and initialize state.
-///
-/// This runs at the start of every stage, so per-stage `[deform]` overrides
-/// inside `[[run]]` blocks take effect. When a stage has no `[deform]`
-/// section, all axes are cleared so deformation doesn't persist from a
-/// previous stage.
 fn setup_deform(
     mut state: ResMut<DeformState>,
     domain: Res<Domain>,
     comm: Res<CommResource>,
     stage_overrides: Res<StageOverrides>,
 ) {
-    // Re-read config from the merged (global + current stage) config table.
     let config: DeformConfig = stage_overrides.section("deform");
-
-    // Parse axis definitions fresh from this stage's config.
     let (axes, shear_xy_rate) = validate_deform_config(&config, &domain, comm.size())
         .expect("DeformPlugin validated every declared stage before the scheduler started");
     state.axes = axes;
@@ -567,9 +418,8 @@ fn setup_deform(
     state.shear_initialized = false;
     state.remap = config.remap;
 
-    // Set initial bounds from current domain and reset step counter.
     for (dim, axis) in state.axes.iter_mut().enumerate() {
-        if let Some(ref mut ax) = axis {
+        if let Some(ax) = axis {
             ax.lo_0 = domain.boundaries_low[dim];
             ax.hi_0 = domain.boundaries_high[dim];
         }
@@ -579,7 +429,7 @@ fn setup_deform(
 
     if comm.rank() == 0 && state.has_any() {
         for (dim, axis) in state.axes.iter().enumerate() {
-            if let Some(ref ax) = axis {
+            if let Some(ax) = axis {
                 let range = ax.hi_0 - ax.lo_0;
                 match &ax.style {
                     DeformStyle::Erate { rate } => {
@@ -617,17 +467,6 @@ fn setup_deform(
     }
 }
 
-// ── Update system ───────────────────────────────────────────────────────────
-
-/// Apply box deformation each timestep. Runs at [`ParticleSimScheduleSet::PreInitialIntegration`].
-///
-/// 1. Compute new domain bounds based on deformation style and current step.
-/// 2. Remap atom positions proportionally (affine transform).
-/// 3. Update domain resource (bounds, size, volume, sub-domain).
-/// 4. Signal neighbor rebuild needed by clearing last-build positions.
-///
-/// If any axis collapses to zero or negative size (e.g., excessive compression
-/// rate), the user receives a clear error and the process exits without a panic.
 fn apply_deform(
     mut atoms: ResMut<Atom>,
     mut domain: ResMut<Domain>,
@@ -644,11 +483,8 @@ fn apply_deform(
     let dt = atoms.dt;
     let step = state.step;
     let nlocal = atoms.nlocal() as usize;
+    let atoms = &mut *atoms;
 
-    // Total steps for the current stage, needed by "final" style to compute
-    // interpolation fraction. RunState stores the configured stage step count in
-    // `cycle_remaining[current_stage]`; validate that the scheduler stage has a
-    // matching entry rather than silently treating missing data as a one-step run.
     let total_steps = if needs_stage_total_steps(&state) {
         current_stage_total_steps(run_state.as_deref(), scheduler_manager.as_deref())
             .expect("DeformPlugin validated the declared run stages before the scheduler started")
@@ -658,10 +494,9 @@ fn apply_deform(
 
     let mut box_changed = false;
 
-    for dim in 0..3 {
-        let axis = match &state.axes[dim] {
-            Some(ax) => ax,
-            None => continue,
+    for (dim, axis) in state.axes.iter().enumerate() {
+        let Some(axis) = axis else {
+            continue;
         };
 
         let old_lo = domain.boundaries_low[dim];
@@ -675,28 +510,19 @@ fn apply_deform(
 
         let new_size = new_hi - new_lo;
 
-        // Remap atom positions proportionally
         if state.remap && old_size > 0.0 {
             let scale = new_size / old_size;
             let new_center = (new_lo + new_hi) * 0.5;
             let old_center = (old_lo + old_hi) * 0.5;
 
-            for i in 0..nlocal {
-                // Affine transform: shift to old center, scale, shift to new center.
-                // Geometry is f64; widen pos, transform, store back as Real.
-                atoms.pos[i][dim] =
-                    (new_center + (atoms.pos[i][dim] as f64 - old_center) * scale) as Real;
+            for pos in atoms.pos.iter_mut().take(nlocal) {
+                pos[dim] = (new_center + (real_to_f64(pos[dim]) - old_center) * scale) as Real;
             }
         }
 
-        // Update domain bounds
         domain.boundaries_low[dim] = new_lo;
         domain.boundaries_high[dim] = new_hi;
         domain.size[dim] = new_size;
-
-        // Update sub-domain bounds (single-processor: same as global)
-        // For multi-proc, this is a simplification; full MPI would need
-        // re-decomposition, but for single-proc it's correct.
         domain.sub_domain_low[dim] = new_lo;
         domain.sub_domain_high[dim] = new_hi;
         domain.sub_length[dim] = new_size;
@@ -704,54 +530,35 @@ fn apply_deform(
         box_changed = true;
     }
 
-    // ── Lees–Edwards xy shear (triclinic) ────────────────────────────────────
     if let Some(rate) = state.shear_xy_rate {
         let lx = domain.size[0];
         let ly = domain.size[1];
-        // Streaming-velocity jump across the moving gradient (y) box edge.
         let dv = rate * ly;
 
-        // One-time linear streaming profile v_x = γ̇·(y − y_center), so the system
-        // starts near steady simple shear (centered → ~zero net x-momentum).
         if !state.shear_initialized {
             let yc = 0.5 * (domain.boundaries_low[1] + domain.boundaries_high[1]);
-            for i in 0..nlocal {
-                atoms.vel[i][0] += (rate * (atoms.pos[i][1] as f64 - yc)) as Real;
+            for (pos, vel) in atoms.pos.iter().zip(atoms.vel.iter_mut()).take(nlocal) {
+                vel[0] += (rate * (real_to_f64(pos[1]) - yc)) as Real;
             }
             state.shear_initialized = true;
         }
 
-        // Engineering tilt xy(t) = γ̇·Ly·t, box-flip-wrapped into [−Lx/2, Lx/2].
-        // The wrap is an exact relabeling to an equivalent periodic image (b → b−a),
-        // which keeps the ghost/stencil reach bounded; atoms re-image in `pbc`.
+        // Box-flip wrap into [-Lx/2, Lx/2] keeps the ghost/stencil reach bounded.
         let raw = rate * dt * step as f64 * ly;
-        let xy = raw - lx * (raw / lx).round();
-        domain.tilt[0] = xy;
+        domain.tilt[0] = raw - lx * (raw / lx).round();
         domain.boundary_vel[0] = dv;
         domain.triclinic = true;
-        // Tilt grows each step → rebuild the tilt-dependent neighbor stencil.
-        domain.bounds_changed = true;
         box_changed = true;
     }
 
     if box_changed {
-        // Update volume
         domain.volume = domain.size[0] * domain.size[1] * domain.size[2];
-
-        // Recompute the neighbor bin grid for the new box extents. Without this,
-        // a deforming box keeps a stale grid: on expansion atoms spread past the
-        // grid, clamp into edge cells, and a stencil offset from an edge cell can
-        // run past `bin_total_cells` → out-of-bounds in the (unchecked) neighbor
-        // build (a SIGSEGV seen on dilute box expansion). `sort_atoms_by_bin`
-        // calls `recompute_bins` when this flag is set.
+        // Trigger `recompute_bins` in `sort_atoms_by_bin`; a stale bin grid under
+        // box expansion or tilt changes can run past `bin_total_cells`.
         domain.bounds_changed = true;
-
-        // Force neighbor rebuild by clearing last build positions
         neighbor.last_build_pos.clear();
     }
 }
-
-// ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -760,16 +567,23 @@ mod tests {
     use soil_core::BoundaryType;
     use soil_core::RunState;
 
-    // Local test helper: build `n` atoms laid out along x. Kept inline so SOIL
-    // builds standalone without depending on any physics-tier test crate.
-    fn make_atoms(n: usize) -> Atom {
+    fn make_atoms_at(positions: &[[f64; 3]], radius: f64) -> Atom {
         let mut atom = Atom::new();
-        for i in 0..n {
-            unsafe { atom.push_test_atom(i as u32, [i as f64, 0.0, 0.0], 0.5, 1.0) };
+        for (i, &pos) in positions.iter().enumerate() {
+            // SAFETY: Core-only test fixture with no registered AtomData extensions;
+            // layout is set immediately below to match the pushed rows.
+            unsafe { atom.push_test_atom(i as u32, pos, radius, 1.0) };
         }
+        let n = positions.len();
+        // SAFETY: Core-only fixture with `n` local rows, 0 ghost rows, and no extensions.
         unsafe { atom.set_layout_unchecked(n as u32, 0, n as u64) };
         atom.dt = 0.001;
         atom
+    }
+
+    fn make_atoms(n: usize) -> Atom {
+        let positions: Vec<[f64; 3]> = (0..n).map(|i| [i as f64, 0.0, 0.0]).collect();
+        make_atoms_at(&positions, 0.5)
     }
 
     #[test]
@@ -809,10 +623,7 @@ x = { style = "erate" }
     }
 
     fn make_run_state(total_steps: u32) -> RunState {
-        let mut rs = RunState::new();
-        rs.cycle_count.push(0);
-        rs.cycle_remaining.push(total_steps);
-        rs
+        make_multi_stage_run_state(&[total_steps])
     }
 
     fn make_multi_stage_run_state(stage_steps: &[u32]) -> RunState {
@@ -830,14 +641,29 @@ x = { style = "erate" }
         scheduler_manager
     }
 
+    fn make_deform_app(
+        atoms: Atom,
+        domain: Domain,
+        state: DeformState,
+        run_state: RunState,
+        stage_index: Option<usize>,
+    ) -> App {
+        let mut app = App::new();
+        app.add_resource(atoms);
+        app.add_resource(domain);
+        app.add_resource(state);
+        app.add_resource(make_neighbor());
+        app.add_resource(run_state);
+        if let Some(idx) = stage_index {
+            app.add_resource(make_scheduler_manager(idx));
+        }
+        app.add_update_system(apply_deform, ParticleSimScheduleSet::PreInitialIntegration);
+        app.organize_systems();
+        app
+    }
+
     #[test]
     fn erate_shrinks_box_symmetrically() {
-        let domain = make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
-        let mut atoms = make_atoms(0);
-        atoms.dt = 0.001;
-        let neighbor = make_neighbor();
-        let run_state = make_run_state(1000);
-
         let state = DeformState {
             axes: [
                 None,
@@ -855,25 +681,19 @@ x = { style = "erate" }
             initialized: true,
         };
 
-        // After 1 step with rate=-1.0, dt=0.001:
-        // scale = 1 + (-1.0) * 0.001 * 1 = 0.999
-        // new L = 1.0 * 0.999 = 0.999
-        // center = 0.5 => new_lo = 0.5 - 0.4995 = 0.0005, new_hi = 0.5 + 0.4995 = 0.9995
-        let mut app = App::new();
-        app.add_resource(atoms);
-        app.add_resource(domain);
-        app.add_resource(state);
-        app.add_resource(neighbor);
-        app.add_resource(run_state);
-        app.add_update_system(apply_deform, ParticleSimScheduleSet::PreInitialIntegration);
-        app.organize_systems();
+        let mut app = make_deform_app(
+            make_atoms(0),
+            make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            state,
+            make_run_state(1000),
+            None,
+        );
         app.run();
 
         let d = app.get_resource_ref::<Domain>().unwrap();
         assert!((d.boundaries_low[2] - 0.0005).abs() < 1e-12);
         assert!((d.boundaries_high[2] - 0.9995).abs() < 1e-12);
         assert!((d.size[2] - 0.999).abs() < 1e-12);
-        // x and y should be unchanged
         assert!((d.boundaries_low[0]).abs() < 1e-12);
         assert!((d.boundaries_high[0] - 1.0).abs() < 1e-12);
     }
@@ -882,10 +702,6 @@ x = { style = "erate" }
     fn vel_expands_box() {
         let mut atoms = make_atoms(0);
         atoms.dt = 0.01;
-        let domain = make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
-        let neighbor = make_neighbor();
-        let run_state = make_run_state(100);
-
         let state = DeformState {
             axes: [
                 Some(AxisDeform {
@@ -903,31 +719,21 @@ x = { style = "erate" }
             initialized: true,
         };
 
-        let mut app = App::new();
-        app.add_resource(atoms);
-        app.add_resource(domain);
-        app.add_resource(state);
-        app.add_resource(neighbor);
-        app.add_resource(run_state);
-        app.add_update_system(apply_deform, ParticleSimScheduleSet::PreInitialIntegration);
-        app.organize_systems();
+        let mut app = make_deform_app(
+            atoms,
+            make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            state,
+            make_run_state(100),
+            None,
+        );
         app.run();
 
-        // After 1 step: delta = 1.0 * 0.01 * 1 = 0.01
-        // new_l = 1.0 + 0.01 = 1.01, center = 0.5
-        // new_lo = 0.5 - 0.505 = -0.005, new_hi = 0.5 + 0.505 = 1.005
         let d = app.get_resource_ref::<Domain>().unwrap();
         assert!((d.size[0] - 1.01).abs() < 1e-12);
     }
 
     #[test]
     fn final_ramps_to_target() {
-        let mut atoms = make_atoms(0);
-        atoms.dt = 0.001;
-        let domain = make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
-        let neighbor = make_neighbor();
-        let run_state = make_run_state(10); // 10 total steps
-
         let state = DeformState {
             axes: [
                 None,
@@ -948,37 +754,25 @@ x = { style = "erate" }
             initialized: true,
         };
 
-        let mut app = App::new();
-        app.add_resource(atoms);
-        app.add_resource(domain);
-        app.add_resource(state);
-        app.add_resource(neighbor);
-        app.add_resource(run_state);
-        app.add_resource(make_scheduler_manager(0));
-        app.add_update_system(apply_deform, ParticleSimScheduleSet::PreInitialIntegration);
-        app.organize_systems();
+        let mut app = make_deform_app(
+            make_atoms(0),
+            make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            state,
+            make_run_state(10),
+            Some(0),
+        );
 
-        // Run 10 steps
         for _ in 0..10 {
             app.run();
         }
 
         let d = app.get_resource_ref::<Domain>().unwrap();
-        // After 10 steps of 10 total: frac = 1.0
-        // new_lo = 0.0 + (0.1 - 0.0) * 1.0 = 0.1
-        // new_hi = 1.0 + (0.9 - 1.0) * 1.0 = 0.9
         assert!((d.boundaries_low[1] - 0.1).abs() < 1e-10);
         assert!((d.boundaries_high[1] - 0.9).abs() < 1e-10);
     }
 
     #[test]
     fn final_uses_current_stage_total_steps_in_multi_stage_run_state() {
-        let mut atoms = make_atoms(0);
-        atoms.dt = 0.001;
-        let domain = make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
-        let neighbor = make_neighbor();
-        let run_state = make_multi_stage_run_state(&[3, 0, 4]);
-
         let state = DeformState {
             axes: [
                 Some(AxisDeform {
@@ -999,15 +793,13 @@ x = { style = "erate" }
             initialized: true,
         };
 
-        let mut app = App::new();
-        app.add_resource(atoms);
-        app.add_resource(domain);
-        app.add_resource(state);
-        app.add_resource(neighbor);
-        app.add_resource(run_state);
-        app.add_resource(make_scheduler_manager(2));
-        app.add_update_system(apply_deform, ParticleSimScheduleSet::PreInitialIntegration);
-        app.organize_systems();
+        let mut app = make_deform_app(
+            make_atoms(0),
+            make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            state,
+            make_multi_stage_run_state(&[3, 0, 4]),
+            Some(2),
+        );
 
         for _ in 0..2 {
             app.run();
@@ -1030,12 +822,6 @@ x = { style = "erate" }
 
     #[test]
     fn final_zero_step_stage_uses_zero_total_without_one_step_fallback() {
-        let mut atoms = make_atoms(0);
-        atoms.dt = 0.001;
-        let domain = make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
-        let neighbor = make_neighbor();
-        let run_state = make_multi_stage_run_state(&[5, 0]);
-
         let state = DeformState {
             axes: [
                 None,
@@ -1056,15 +842,13 @@ x = { style = "erate" }
             initialized: true,
         };
 
-        let mut app = App::new();
-        app.add_resource(atoms);
-        app.add_resource(domain);
-        app.add_resource(state);
-        app.add_resource(neighbor);
-        app.add_resource(run_state);
-        app.add_resource(make_scheduler_manager(1));
-        app.add_update_system(apply_deform, ParticleSimScheduleSet::PreInitialIntegration);
-        app.organize_systems();
+        let mut app = make_deform_app(
+            make_atoms(0),
+            make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            state,
+            make_multi_stage_run_state(&[5, 0]),
+            Some(1),
+        );
         app.run();
 
         let d = app.get_resource_ref::<Domain>().unwrap();
@@ -1096,18 +880,7 @@ x = { style = "erate" }
 
     #[test]
     fn remap_scales_atom_positions() {
-        let mut atoms = Atom::new();
-        atoms.dt = 0.001;
-        // Place atom at center of box
-        unsafe { atoms.push_test_atom(0, [0.5, 0.5, 0.5], 0.1, 1.0) };
-        // Place atom at 3/4 of box
-        unsafe { atoms.push_test_atom(1, [0.75, 0.5, 0.75], 0.1, 1.0) };
-        unsafe { atoms.set_layout_unchecked(2, 0, 2) };
-
-        let domain = make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
-        let neighbor = make_neighbor();
-        let run_state = make_run_state(1000);
-
+        let atoms = make_atoms_at(&[[0.5, 0.5, 0.5], [0.75, 0.5, 0.75]], 0.1);
         let state = DeformState {
             axes: [
                 None,
@@ -1125,44 +898,32 @@ x = { style = "erate" }
             initialized: true,
         };
 
-        let mut app = App::new();
-        app.add_resource(atoms);
-        app.add_resource(domain);
-        app.add_resource(state);
-        app.add_resource(neighbor);
-        app.add_resource(run_state);
-        app.add_update_system(apply_deform, ParticleSimScheduleSet::PreInitialIntegration);
-        app.organize_systems();
+        let mut app = make_deform_app(
+            atoms,
+            make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            state,
+            make_run_state(1000),
+            None,
+        );
         app.run();
 
         let a = app.get_resource_ref::<Atom>().unwrap();
         let d = app.get_resource_ref::<Domain>().unwrap();
 
-        // Atom 0 at center should stay at center
         let center_z = (d.boundaries_low[2] + d.boundaries_high[2]) * 0.5;
         assert!(
-            (a.pos[0][2] as f64 - center_z).abs() < 1e-12,
+            (real_to_f64(a.pos[0][2]) - center_z).abs() < 1e-12,
             "Center atom should stay at center: {} vs {}",
             a.pos[0][2],
             center_z
         );
-
-        // x positions should be unchanged (no x deform)
         assert!((a.pos[0][0] - 0.5).abs() < 1e-12);
         assert!((a.pos[1][0] - 0.75).abs() < 1e-12);
     }
 
     #[test]
     fn no_remap_leaves_atoms_in_place() {
-        let mut atoms = Atom::new();
-        atoms.dt = 0.001;
-        unsafe { atoms.push_test_atom(0, [0.5, 0.5, 0.5], 0.1, 1.0) };
-        unsafe { atoms.set_layout_unchecked(1, 0, 1) };
-
-        let domain = make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
-        let neighbor = make_neighbor();
-        let run_state = make_run_state(1000);
-
+        let atoms = make_atoms_at(&[[0.5, 0.5, 0.5]], 0.1);
         let state = DeformState {
             axes: [
                 None,
@@ -1180,18 +941,16 @@ x = { style = "erate" }
             initialized: true,
         };
 
-        let mut app = App::new();
-        app.add_resource(atoms);
-        app.add_resource(domain);
-        app.add_resource(state);
-        app.add_resource(neighbor);
-        app.add_resource(run_state);
-        app.add_update_system(apply_deform, ParticleSimScheduleSet::PreInitialIntegration);
-        app.organize_systems();
+        let mut app = make_deform_app(
+            atoms,
+            make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            state,
+            make_run_state(1000),
+            None,
+        );
         app.run();
 
         let a = app.get_resource_ref::<Atom>().unwrap();
-        // Position should be unchanged
         assert!((a.pos[0][2] - 0.5).abs() < 1e-12);
     }
 
@@ -1199,10 +958,6 @@ x = { style = "erate" }
     fn multiple_axes_deform_independently() {
         let mut atoms = make_atoms(0);
         atoms.dt = 0.01;
-        let domain = make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
-        let neighbor = make_neighbor();
-        let run_state = make_run_state(100);
-
         let state = DeformState {
             axes: [
                 Some(AxisDeform {
@@ -1224,36 +979,23 @@ x = { style = "erate" }
             initialized: true,
         };
 
-        let mut app = App::new();
-        app.add_resource(atoms);
-        app.add_resource(domain);
-        app.add_resource(state);
-        app.add_resource(neighbor);
-        app.add_resource(run_state);
-        app.add_update_system(apply_deform, ParticleSimScheduleSet::PreInitialIntegration);
-        app.organize_systems();
+        let mut app = make_deform_app(
+            atoms,
+            make_domain([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            state,
+            make_run_state(100),
+            None,
+        );
         app.run();
 
         let d = app.get_resource_ref::<Domain>().unwrap();
-
-        // X: vel=1.0, dt=0.01, step=1 => delta=0.01, new_l=1.01
         assert!((d.size[0] - 1.01).abs() < 1e-12);
-
-        // Y: unchanged
         assert!((d.size[1] - 1.0).abs() < 1e-12);
-
-        // Z: erate=-0.5, dt=0.01, step=1 => scale = 1 + (-0.5)*0.01*1 = 0.995
         assert!((d.size[2] - 0.995).abs() < 1e-12);
     }
 
     #[test]
     fn volume_updates_correctly() {
-        let mut atoms = make_atoms(0);
-        atoms.dt = 0.001;
-        let domain = make_domain([0.0, 0.0, 0.0], [2.0, 3.0, 4.0]);
-        let neighbor = make_neighbor();
-        let run_state = make_run_state(1000);
-
         let state = DeformState {
             axes: [
                 None,
@@ -1271,14 +1013,13 @@ x = { style = "erate" }
             initialized: true,
         };
 
-        let mut app = App::new();
-        app.add_resource(atoms);
-        app.add_resource(domain);
-        app.add_resource(state);
-        app.add_resource(neighbor);
-        app.add_resource(run_state);
-        app.add_update_system(apply_deform, ParticleSimScheduleSet::PreInitialIntegration);
-        app.organize_systems();
+        let mut app = make_deform_app(
+            make_atoms(0),
+            make_domain([0.0, 0.0, 0.0], [2.0, 3.0, 4.0]),
+            state,
+            make_run_state(1000),
+            None,
+        );
         app.run();
 
         let d = app.get_resource_ref::<Domain>().unwrap();

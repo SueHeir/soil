@@ -1,80 +1,8 @@
-//! Method-agnostic position constraints for SOIL.
+//! Method-agnostic translational constraints for SOIL (`[[pin]]`).
 //!
-//! This crate provides fixes that constrain atom *kinematics* using only the
-//! base [`Atom`] state (position, velocity, force) — no knowledge of any
-//! particular particle method. The DEM-specific fixes (which reach into
-//! rotational state such as `omega`/`torque`) live in DIRT's `dirt_fixes`
-//! crate instead.
-//!
-//! # Available Fixes
-//!
-//! | Fix | TOML key | Description |
-//! |-----|----------|-------------|
-//! | [`PinDef`] | `[[pin]]` | Hard **translational** position constraint — captures pos at setup, restores every step |
-//!
-//! # Plugin
-//!
-//! - [`SoilFixesPlugin`] — registers the `[[pin]]` constraint.
-//!
-//! [`SoilFixesPlugin`] is **not** part of any default plugin group (it is not in
-//! `dirt_core`'s `CorePlugins`, nor in `dirt_granular`'s
-//! `GranularDefaultPlugins`). Add it explicitly:
-//!
-//! ```no_run
-//! use grass_app::prelude::*;
-//! use soil_fixes::SoilFixesPlugin;
-//!
-//! # // `CorePlugins` actually lives downstream in `dirt_core`; stubbed here so
-//! # // the doctest compiles against soil alone.
-//! # struct CorePlugins;
-//! # impl Plugin for CorePlugins { fn build(&self, _: &mut App) {} }
-//! let mut app = App::new();
-//! app.add_plugins(CorePlugins)        // input, comm, domain, neighbor, groups, run loop
-//!    .add_plugins(SoilFixesPlugin);   // ← enables [[pin]]
-//! ```
-//!
-//! with a `[[pin]]` block in the TOML config naming an atom group:
-//!
-//! ```toml
-//! [[group]]
-//! name = "anchor"
-//! region = "base"     # some region defined elsewhere
-//!
-//! [[pin]]
-//! group = "anchor"
-//! ```
-//!
-//! # Scheduling
-//!
-//! `pin` is the minimal "how to write a fix" template: a fix is just a plugin
-//! that registers systems into the per-step Verlet loop. The loop's phases (from
-//! [`soil_core::ParticleSimScheduleSet`]) run in order:
-//!
-//! ```text
-//! PreInitialIntegration → InitialIntegration → … → Force → PostForce → … → FinalIntegration
-//! ```
-//!
-//! `pin` hooks **two** of them:
-//!
-//! - **`PreInitialIntegration`** — restore position/zero velocity *before* the
-//!   Verlet drift, so the integrator cannot move a pinned atom this step.
-//! - **`PostForce`** — re-enforce *after* forces are computed (and lazily capture
-//!   the initial position on the first step the group mask is populated), so the
-//!   final half-kick sees `f = 0` and the next step starts from `v = 0`.
-//!
-//! Hooking both the pre-drift and post-force passes is why a pinned atom is
-//! bit-for-bit fixed whenever forces are evaluated — see [`PinDef`].
-//!
-//! # `pin` vs `freeze`
-//!
-//! `pin` is a *positional* constraint: it captures each atom's setup-time
-//! position and **restores** it bit-for-bit every step, so anything that would
-//! move the atom (Verlet drift, a stray force) is corrected. It touches only
-//! translational state, so it works for any particle method.
-//!
-//! For full immobilization that *also* freezes rotation, use DIRT's `[[freeze]]`
-//! fix, which zeros velocity, force, and (for DEM atoms) angular velocity and
-//! torque.
+//! [`SoilFixesPlugin`] captures each pinned atom's initial position lazily on the
+//! first populated group mask and restores it (zeroing velocity and force) at both
+//! [`ParticleSimScheduleSet::PreInitialIntegration`] and [`ParticleSimScheduleSet::PostForce`].
 
 #![warn(missing_docs)]
 
@@ -89,29 +17,7 @@ use soil_core::{
     ParticleSimScheduleSet, Real, ScheduleSetupSet,
 };
 
-/// Pins atoms in a group at their starting positions — a **hard translational
-/// constraint**. The captured setup-time position is restored every step, both
-/// **before** the Verlet drift step (`PreInitialIntegration`) and **after**
-/// forces are computed (`PostForce`), and velocity and force are zeroed.
-///
-/// This matters for bonded-particle simulations where a pinned atom is the
-/// neighbour of a flexible one: any tiny drift of the pinned atom's position
-/// during `InitialIntegration` would perturb the bond force on its neighbour.
-/// With `PinDef`, the pinned atom is bit-for-bit at its starting position
-/// whenever forces are evaluated.
-///
-/// Position is captured on the **first** step when the group mask is populated
-/// (so initial atom migration has settled) and remains fixed thereafter.
-///
-/// `pin` constrains translation only. To additionally freeze rotation, use
-/// DIRT's `[[freeze]]` fix.
-///
-/// # TOML Configuration
-///
-/// ```toml
-/// [[pin]]
-/// group = "anchor"   # (required) name of the atom group to pin
-/// ```
+/// Configuration for a `[[pin]]` translational position constraint.
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct PinDef {
@@ -119,26 +25,20 @@ pub struct PinDef {
     pub group: String,
 }
 
-/// Runtime state for `[[pin]]` fixes: captured initial positions keyed by
-/// group name and then by global atom tag. Population is lazy — filled on the
-/// first application for each group.
+/// Captured initial positions for `[[pin]]` groups, populated lazily on first populated mask.
 #[derive(Default)]
 pub struct PinState {
-    /// `{group_name → {global_tag → initial_pos}}`.
+    /// Captured positions keyed by `group_name -> global_tag -> [x, y, z]`.
     pub captured: HashMap<String, HashMap<u32, [f64; 3]>>,
 }
 
-/// Storage for all configured `[[pin]]` definitions, populated at plugin build
-/// time from the TOML config and stored as an [`App`] resource.
+/// Resource storing all configured `[[pin]]` definitions.
 pub struct PinRegistry {
-    /// All `[[pin]]` definitions.
+    /// Configured `[[pin]]` entries.
     pub pins: Vec<PinDef>,
 }
 
-/// Plugin that registers the `[[pin]]` translational position constraint.
-///
-/// Only registers update systems when at least one `[[pin]]` is configured,
-/// avoiding per-timestep overhead otherwise.
+/// Plugin registering `[[pin]]` translational position constraints.
 pub struct SoilFixesPlugin;
 
 impl Plugin for SoilFixesPlugin {
@@ -162,19 +62,9 @@ impl Plugin for SoilFixesPlugin {
 
     fn try_build(&self, app: &mut App) -> Result<(), AppError> {
         let registry = if let Some(config) = app.get_resource_ref::<Config>() {
-            PinRegistry {
-                pins: config
-                    .try_parse_array::<PinDef>("pin")
-                    .map_err(|error| AppError::message(error.to_string()))?,
-            }
-        } else {
-            PinRegistry { pins: Vec::new() }
-        };
-
-        // Group references are configuration, not a late simulation event.  Check
-        // them while the caller can still receive an AppError; the scheduled
-        // system below may then treat a missing name as an internal ordering bug.
-        if let Some(config) = app.get_resource_ref::<Config>() {
+            let pins = config
+                .try_parse_array::<PinDef>("pin")
+                .map_err(|error| AppError::message(error.to_string()))?;
             let groups = stage_tables(&config)
                 .map_err(|error| AppError::message(error.to_string()))?
                 .into_iter()
@@ -182,7 +72,7 @@ impl Plugin for SoilFixesPlugin {
                 .map(|stage| stage.try_parse_array::<soil_core::GroupDef>("group"))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| AppError::message(error.to_string()))?;
-            for pin in &registry.pins {
+            for pin in &pins {
                 if pin.group != "all"
                     && !groups
                         .iter()
@@ -194,7 +84,10 @@ impl Plugin for SoilFixesPlugin {
                     )));
                 }
             }
-        }
+            PinRegistry { pins }
+        } else {
+            PinRegistry { pins: Vec::new() }
+        };
 
         install_pins(app, registry);
         Ok(())
@@ -209,20 +102,11 @@ fn install_pins(app: &mut App, registry: PinRegistry) {
 
     app.add_resource(registry)
         .add_resource(PinState::default())
-        .add_setup_system(setup_pins, ScheduleSetupSet::PostSetup);
-
-    // PreInitialIntegration: enforce pos/vel/force BEFORE the Verlet drift
-    // step, so any would-be drift is cancelled before forces are computed.
-    // (On the first step the group mask may not yet be built, in which case
-    // the impl is a no-op and the PostForce pass below picks things up.)
-    app.add_update_system(apply_pin_pre, ParticleSimScheduleSet::PreInitialIntegration);
-    // PostForce: capture (on the first step that has a populated mask) and
-    // re-enforce, ensuring FinalIntegration has f=0 and the next step's
-    // InitialIntegration has v=0.
-    app.add_update_system(apply_pin_post, ParticleSimScheduleSet::PostForce);
+        .add_setup_system(setup_pins, ScheduleSetupSet::PostSetup)
+        .add_update_system(apply_pin, ParticleSimScheduleSet::PreInitialIntegration)
+        .add_update_system(apply_pin, ParticleSimScheduleSet::PostForce);
 }
 
-/// Validates pin group names at setup time and prints a summary on rank 0.
 fn setup_pins(registry: Res<PinRegistry>, comm: Res<CommResource>, groups: Res<GroupRegistry>) {
     for f in &registry.pins {
         groups
@@ -240,12 +124,6 @@ fn setup_pins(registry: Res<PinRegistry>, comm: Res<CommResource>, groups: Res<G
     }
 }
 
-/// Shared implementation for `apply_pin_pre` and `apply_pin_post`.
-///
-/// Pins every atom in a `[[pin]]` group to its captured initial position,
-/// zeroing velocity and force. Position is captured **lazily** on the first
-/// call where the group mask has been populated. Keyed by global atom tag, so
-/// pinned atoms stay correctly attached even after MPI migration.
 fn apply_pin_impl(
     atoms: &mut Atom,
     registry: &PinRegistry,
@@ -260,23 +138,21 @@ fn apply_pin_impl(
             continue;
         }
 
-        if !state.captured.contains_key(&def.group) {
-            let mut pinned: HashMap<u32, [f64; 3]> = HashMap::new();
+        // Keyed by global tag so pinned atoms stay attached after MPI migration.
+        let pinned = state.captured.entry(def.group.clone()).or_insert_with(|| {
+            let mut map = HashMap::new();
             for i in 0..nlocal {
                 if group.mask[i] {
-                    // Captured pin positions stored in f64 (lossless across precisions).
-                    let p = atoms.pos[i];
-                    pinned.insert(atoms.tag[i], [p[0] as f64, p[1] as f64, p[2] as f64]);
+                    map.insert(atoms.tag[i], atoms.pos[i].map(f64::from));
                 }
             }
-            state.captured.insert(def.group.clone(), pinned);
-        }
+            map
+        });
 
-        let pinned = state.captured.get(&def.group).unwrap();
         for i in 0..nlocal {
             if group.mask[i] {
                 if let Some(&pos) = pinned.get(&atoms.tag[i]) {
-                    atoms.pos[i] = [pos[0] as Real, pos[1] as Real, pos[2] as Real];
+                    atoms.pos[i] = pos.map(|c| c as Real);
                 }
                 atoms.vel[i] = [0.0; 3];
                 atoms.force[i] = [0.0; 3];
@@ -287,9 +163,7 @@ fn apply_pin_impl(
     Ok(())
 }
 
-/// Pre-integration pin enforcement — keeps the Verlet drift step from moving
-/// pinned atoms. Runs at [`ParticleSimScheduleSet::PreInitialIntegration`].
-fn apply_pin_pre(
+fn apply_pin(
     mut atoms: ResMut<Atom>,
     registry: Res<PinRegistry>,
     groups: Res<GroupRegistry>,
@@ -299,22 +173,6 @@ fn apply_pin_pre(
         eprintln!("ERROR: fix pin: {err}");
     }
 }
-
-/// Post-force pin enforcement — also does the lazy position capture on the
-/// first step the group mask is populated. Runs at
-/// [`ParticleSimScheduleSet::PostForce`].
-fn apply_pin_post(
-    mut atoms: ResMut<Atom>,
-    registry: Res<PinRegistry>,
-    groups: Res<GroupRegistry>,
-    mut state: ResMut<PinState>,
-) {
-    if let Err(err) = apply_pin_impl(&mut atoms, &registry, &groups, &mut state) {
-        eprintln!("ERROR: fix pin: {err}");
-    }
-}
-
-// ── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -325,8 +183,11 @@ mod tests {
     fn make_atoms(n: usize) -> Atom {
         let mut atom = Atom::new();
         for i in 0..n {
+            // SAFETY: Core-only test fixture with no registered AtomData extensions;
+            // layout is set immediately below to match the `n` pushed rows.
             unsafe { atom.push_test_atom(i as u32, [i as f64, 0.0, 0.0], 0.5, 1.0) };
         }
+        // SAFETY: Core-only fixture with `n` local rows, 0 ghost rows, and no extensions.
         unsafe { atom.set_layout_unchecked(n as u32, 0, n as u64) };
         atom.dt = 0.001;
         atom
@@ -384,7 +245,7 @@ mod tests {
         app.add_resource(groups);
         app.add_resource(registry);
         app.add_resource(state);
-        app.add_update_system(apply_pin_post, ParticleSimScheduleSet::PostForce);
+        app.add_update_system(apply_pin, ParticleSimScheduleSet::PostForce);
         app.organize_systems();
         app.run();
 
@@ -418,7 +279,7 @@ mod tests {
         app.add_resource(groups);
         app.add_resource(registry);
         app.add_resource(state);
-        app.add_update_system(apply_pin_pre, ParticleSimScheduleSet::PreInitialIntegration);
+        app.add_update_system(apply_pin, ParticleSimScheduleSet::PreInitialIntegration);
         app.organize_systems();
         app.run();
 
@@ -448,7 +309,7 @@ mod tests {
         app.add_resource(groups);
         app.add_resource(registry);
         app.add_resource(state);
-        app.add_update_system(apply_pin_pre, ParticleSimScheduleSet::PreInitialIntegration);
+        app.add_update_system(apply_pin, ParticleSimScheduleSet::PreInitialIntegration);
         app.organize_systems();
         app.run();
 
@@ -480,7 +341,7 @@ mod tests {
         app.add_resource(groups);
         app.add_resource(registry);
         app.add_resource(state);
-        app.add_update_system(apply_pin_pre, ParticleSimScheduleSet::PreInitialIntegration);
+        app.add_update_system(apply_pin, ParticleSimScheduleSet::PreInitialIntegration);
         app.organize_systems();
         app.run();
 

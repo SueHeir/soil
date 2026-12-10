@@ -1,34 +1,8 @@
-//! Substrate-level proof that soil's spatial hierarchy + near/far partition is
-//! enough to build a long-range particle method — self-proved against the direct
-//! O(n²) sum.
-//!
-//! The physics here (a 1/r kernel, per-atom "charges") lives ENTIRELY in this
-//! example: soil itself stays method-agnostic. We only reach into `soil_core` for
-//! the agnostic primitives — [`Octree`], [`Octree::near_pairs`],
-//! [`Octree::far_field_partition`], [`Octree::monopoles`]. A gravity code (masses,
-//! attractive 1/r), an Ewald real/reciprocal split, or an SPH far-field would sit
-//! here in exactly the same place; none of it is baked into the substrate.
-//!
-//! Three checks, matching the goal's acceptance criteria:
-//!
-//! 1. **Near/far partition == brute force.** [`near_pairs`](Octree::near_pairs)
-//!    reproduces the brute-force O(n²) within-cutoff neighbor set exactly, at
-//!    several cutoffs including one past the diameter (all pairs). The near set
-//!    plus its complement (the far set) is a clean partition of all C(n,2) pairs.
-//! 2. **Treecode == direct sum, to a defensible tolerance.** A monopole treecode
-//!    built on the tree reproduces the direct 1/r potential; the error shrinks as
-//!    the opening angle θ → 0 at the ~θ² rate the monopole approximation predicts,
-//!    i.e. it is *consistent* with the direct sum, not merely close at one θ.
-//! 3. **Sub-O(n²) scaling.** The treecode's interaction count grows far slower
-//!    than the n²/2 of the direct sum; a log–log fit gives an exponent well below
-//!    2 (Barnes–Hut is ~n log n).
-//!
-//! Run: `cargo run --release --example tree_farfield_proof`
+//! Validates `soil_core::Octree` near/far partitioning, `1/r` treecode convergence, and sub-quadratic scaling.
 
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use soil_core::Octree;
 
-/// Deterministic points in the unit cube.
 fn random_points(n: usize, seed: u64) -> Vec<[f64; 3]> {
     let mut rng = StdRng::seed_from_u64(seed);
     (0..n)
@@ -42,8 +16,7 @@ fn random_points(n: usize, seed: u64) -> Vec<[f64; 3]> {
         .collect()
 }
 
-/// Deterministic positive "charges" (all positive keeps the potential bounded
-/// away from zero, so relative error is well defined — think masses in gravity).
+// Strictly positive weights keep the potential bounded away from zero for relative error.
 fn charges(n: usize, seed: u64) -> Vec<f64> {
     let mut rng = StdRng::seed_from_u64(seed);
     (0..n).map(|_| 0.5 + rng.random::<f64>()).collect()
@@ -57,7 +30,6 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
-/// The reference: direct O(n²) sum of the 1/r kernel, φ_i = Σ_{j≠i} q_j / r_ij.
 fn direct_potential(pos: &[[f64; 3]], q: &[f64]) -> Vec<f64> {
     let n = pos.len();
     let mut phi = vec![0.0f64; n];
@@ -73,10 +45,6 @@ fn direct_potential(pos: &[[f64; 3]], q: &[f64]) -> Vec<f64> {
     phi
 }
 
-/// The treecode: for each target, split sources via `far_field_partition`, sum
-/// near sources directly and far clusters through their monopole. Returns the
-/// potential and the total number of kernel evaluations (near atoms + far nodes)
-/// — the work measure for the scaling check.
 fn treecode_potential(tree: &Octree, pos: &[[f64; 3]], q: &[f64], theta: f64) -> (Vec<f64>, u64) {
     let mono = tree.monopoles(pos, q);
     let n = pos.len();
@@ -102,7 +70,6 @@ fn treecode_potential(tree: &Octree, pos: &[[f64; 3]], q: &[f64], theta: f64) ->
     (phi, interactions)
 }
 
-/// max and mean relative error of `approx` vs `reference`.
 fn rel_errors(approx: &[f64], reference: &[f64]) -> (f64, f64) {
     let mut max = 0.0f64;
     let mut sum = 0.0f64;
@@ -114,7 +81,6 @@ fn rel_errors(approx: &[f64], reference: &[f64]) -> (f64, f64) {
     (max, sum / approx.len() as f64)
 }
 
-/// Least-squares slope of log(y) vs log(x).
 fn loglog_slope(xs: &[f64], ys: &[f64]) -> f64 {
     let n = xs.len() as f64;
     let lx: Vec<f64> = xs.iter().map(|v| v.ln()).collect();
@@ -146,7 +112,6 @@ fn main() {
     let mut failures = 0usize;
     println!("== soil far-field tree primitive — self-proof vs brute force ==\n");
 
-    // ---- Check 1: near/far partition reproduces the brute-force neighbor set ----
     println!("[1] near/far partition vs brute-force O(n^2) neighbor set");
     {
         let n = 800;
@@ -160,7 +125,7 @@ fn main() {
             got.sort_unstable();
             want.sort_unstable();
             let near = got.len();
-            let far = total_pairs - near; // complement = far half of the split
+            let far = total_pairs - near;
             let matched = got == want;
             ok &= matched;
             println!(
@@ -183,7 +148,6 @@ fn main() {
         }
     }
 
-    // ---- Check 2: treecode reproduces the direct 1/r sum; error ~ theta^2 -> 0 ----
     println!("[2] 1/r treecode vs direct O(n^2) sum (accuracy + convergence)");
     let (mut prev_mean, mut conv_ratio) = (f64::NAN, f64::NAN);
     {
@@ -205,18 +169,14 @@ fn main() {
             if (theta - 0.2).abs() < 1e-12 {
                 max_at_02 = emax;
                 if prev_mean.is_finite() {
-                    conv_ratio = prev_mean / emean; // mean err ratio between theta=0.4 and 0.2
+                    conv_ratio = prev_mean / emean;
                 }
             }
             if k == 1 {
-                prev_mean = emean; // remember theta=0.4 mean for the ratio at 0.2
+                prev_mean = emean;
             }
         }
-        // Defensible bounds: monopole-at-centroid error is O((size/dist)^2) ~ theta^2.
-        // At theta=0.2 that predicts ~4e-2 worst case; require the measured max below
-        // 5e-2, mean-error convergence between theta=0.4 and 0.2 at least 2.5x
-        // (theta^2 predicts 4x) — i.e. the treecode genuinely converges to the
-        // direct sum as theta -> 0, not just sits near it at one angle.
+        // Monopole error is O(theta^2): expect <5e-2 at theta=0.2 and >=2.5x drop from 0.4 to 0.2.
         let bound_ok = max_at_02 < 5e-2;
         let conv_ok = conv_ratio >= 2.5;
         println!(
@@ -235,7 +195,6 @@ fn main() {
         }
     }
 
-    // ---- Check 3: sub-O(n^2) scaling ----
     println!("[3] scaling: treecode interaction count vs direct n^2/2");
     {
         let theta = 0.4;

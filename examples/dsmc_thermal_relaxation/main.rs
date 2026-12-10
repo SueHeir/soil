@@ -1,21 +1,4 @@
-//! One-dimensional DSMC thermal-relaxation demonstrator on SOIL.
-//!
-//! This example keeps the rarefied-gas physics out of SOIL core: the substrate
-//! owns particle state and spatial cell binning, while this file adds only the
-//! stochastic collision step. The validation is a homogeneous thermal
-//! relaxation test against the published BGK relaxation form
-//! `f(t) = f_eq + (f(0) - f_eq) exp(-nu t)` from
-//! Bhatnagar, Gross & Krook, Phys. Rev. 94, 511-525 (1954). For Maxwell-molecule
-//! DSMC collisions, the temperature anisotropy
-//! `A = T_x - (T_y + T_z)/2` relaxes with the same exponential in collision
-//! time.
-//!
-//! Run with:
-//!
-//! ```sh
-//! cargo run --release --example dsmc_thermal_relaxation -- \
-//!   examples/dsmc_thermal_relaxation/cfg.toml
-//! ```
+//! 1D Maxwell-molecule DSMC thermal relaxation validated against BGK exponential decay.
 
 use std::{any::TypeId, env, fs, path::PathBuf};
 
@@ -72,16 +55,17 @@ fn seed_atoms(app: &mut App, cfg: DsmcConfig) {
     let mut binder = cell.borrow_mut();
     let atoms = binder.downcast_mut::<Atom>().unwrap();
     atoms.dt = 1.0;
-    let mut store = ParticleStore::new(atoms, registry);
-    store.reserve(n);
+    ParticleStore::new(atoms, registry).reserve(n);
 
     for c in 0..cfg.cells_x {
         for p in 0..cfg.particles_per_cell {
             let tag = (c * cfg.particles_per_cell + p) as u32;
             let fx = (p as f64 + 0.5) / cfg.particles_per_cell as f64;
-            store.push_default_local(n as u64).unwrap();
-            let i = store.atoms().len() - 1;
-            drop(store);
+            let i = {
+                let mut store = ParticleStore::new(atoms, registry);
+                store.push_default_local(n as u64).unwrap();
+                store.atoms().len() - 1
+            };
             atoms.tag[i] = tag;
             atoms.pos[i] = [
                 ((c as f64 + fx) * cell_width) as soil_core::Real,
@@ -94,7 +78,6 @@ fn seed_atoms(app: &mut App, cfg: DsmcConfig) {
                 gaussian(&mut rng, cfg.ty0.sqrt()) as soil_core::Real,
                 gaussian(&mut rng, cfg.tz0.sqrt()) as soil_core::Real,
             ];
-            store = ParticleStore::new(atoms, registry);
         }
     }
 }
@@ -105,8 +88,8 @@ fn soil_cells(neighbor: &Neighbor, nlocal: usize) -> Vec<Vec<usize>> {
         let start = neighbor.bin_start[c] as usize;
         let end = neighbor.bin_start[c + 1] as usize;
         let mut members = Vec::new();
-        for m in start..end {
-            let i = neighbor.bin_sorted_atoms[m] as usize;
+        for &atom_idx in &neighbor.bin_sorted_atoms[start..end] {
+            let i = atom_idx as usize;
             if i < nlocal {
                 members.push(i);
             }
@@ -137,16 +120,8 @@ fn collide_cell(
         let i = members[a];
         let j = members[b];
 
-        let vi = [
-            atoms.vel[i][0] as f64,
-            atoms.vel[i][1] as f64,
-            atoms.vel[i][2] as f64,
-        ];
-        let vj = [
-            atoms.vel[j][0] as f64,
-            atoms.vel[j][1] as f64,
-            atoms.vel[j][2] as f64,
-        ];
+        let vi = atoms.vel[i];
+        let vj = atoms.vel[j];
         let cm = [
             0.5 * (vi[0] + vj[0]),
             0.5 * (vi[1] + vj[1]),
@@ -174,16 +149,16 @@ fn temperatures(atoms: &Atom) -> [f64; 3] {
     let n = atoms.nlocal() as usize;
     let mut mean = [0.0; 3];
     for v in atoms.vel[..n].iter() {
-        mean[0] += v[0] as f64;
-        mean[1] += v[1] as f64;
-        mean[2] += v[2] as f64;
+        mean[0] += v[0];
+        mean[1] += v[1];
+        mean[2] += v[2];
     }
     mean.iter_mut().for_each(|m| *m /= n as f64);
 
     let mut t = [0.0; 3];
     for v in atoms.vel[..n].iter() {
         for k in 0..3 {
-            let dv = v[k] as f64 - mean[k];
+            let dv = v[k] - mean[k];
             t[k] += dv * dv;
         }
     }
@@ -258,16 +233,16 @@ fn main() {
             .get_mut_resource(TypeId::of::<Atom>())
             .expect("Atom resource remains registered");
         let mut binder = cell.borrow_mut();
-        let mut atoms = binder.downcast_mut::<Atom>().unwrap();
+        let atoms = binder.downcast_mut::<Atom>().unwrap();
         let mut step_collisions = 0usize;
         for cell in &cells {
             step_collisions +=
-                collide_cell(&mut atoms, cell, cfg.collision_pairs_per_particle, &mut rng);
+                collide_cell(atoms, cell, cfg.collision_pairs_per_particle, &mut rng);
         }
         total_collisions += step_collisions;
         let tau = total_collisions as f64 / nlocal as f64;
         collision_time.push(tau);
-        ratio.push(anisotropy(temperatures(&atoms)) / initial_a);
+        ratio.push(anisotropy(temperatures(atoms)) / initial_a);
     }
 
     let final_tau = *collision_time.last().unwrap();

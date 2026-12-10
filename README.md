@@ -102,7 +102,8 @@ space, borders produce ghosts, and bin-based neighbor lists find nearby pairs.
 near/far partition and monopole aggregation. It is an infrastructure primitive,
 not a complete long-range solver. The force kernel, error control, higher
 multipoles, and time integration remain the responsibility of the method above
-SOIL. The checked `tree_farfield_proof` and `orbit_nbody_gravity` examples show
+SOIL. The checked [`tree_farfield_proof`](examples/tree_farfield_proof/README.md) and
+[`orbit_nbody_gravity`](examples/orbit_nbody_gravity/README.md) examples show
 how to use the tree without moving gravity into the substrate.
 
 ## Evidence and boundaries
@@ -165,7 +166,8 @@ state and force systems as a plugin.
 | [`soil_deform`](crates/soil_deform/README.md) | box deformation, target-size loading, and Lees–Edwards shear |
 | [`soil_fixes`](crates/soil_fixes/README.md) | method-neutral position and velocity constraints |
 
-Configuration and runnable guidance live beside the examples. Public API,
+Configuration, validation summaries ([`examples/VALIDATION.md`](examples/VALIDATION.md)),
+and runnable guidance live beside the examples. Public API,
 parallelism, and model-boundary details live in the crate READMEs and Rust
 documentation.
 

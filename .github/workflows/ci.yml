@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  check:
+    name: fmt + clippy + doc + test + examples (default / MPI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenMPI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopenmpi-dev openmpi-bin
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+
+      - name: cargo clippy (workspace, default features)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo doc (workspace, default features)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+
+      - name: cargo test (workspace, default features)
+        env:
+          OMPI_MCA_rmaps_base_oversubscribe: "1"
+        run: cargo test --workspace
+
+      - name: Run tree_farfield_proof example
+        run: cargo run --release --example tree_farfield_proof
+
+      - name: Run lj_dimer example
+        run: cargo run --release --example lj_dimer
+
+  precision:
+    name: serial + precision modes (double / single / mixed)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo test (serial, precision-double)
+        run: cargo test --workspace --no-default-features --features precision-double
+
+      - name: cargo check (serial, precision-single)
+        run: cargo check --workspace --no-default-features --features precision-single
+
+      - name: cargo check (serial, precision-mixed)
+        run: cargo check --workspace --no-default-features --features precision-mixed

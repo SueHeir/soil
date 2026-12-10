@@ -1,17 +1,4 @@
-//! Minimal Barnes-Hut gravity demonstrator on soil's ORBIT spatial tree.
-//!
-//! This is intentionally an example, not substrate API: gravity, masses,
-//! timestepping, and validation belong to the consumer. `soil_core` supplies only
-//! the agnostic [`Octree`] hierarchy and monopole aggregation.
-//!
-//! Validation uses the analytic two-body circular Kepler orbit with `G = 1`,
-//! total mass `M = 1`, separation `a = 1`, and period `T = 2*pi`. A conservative
-//! opening angle (`theta = 0.5`) keeps the two bodies in the direct near field and
-//! must conserve period and energy. The negative control (`theta = 4.0`) accepts
-//! the root monopole for each target; that aggregate includes the target's own
-//! mass and produces the expected energy drift.
-//!
-//! Run: `cargo run --release --example orbit_nbody_gravity`
+//! Two-body circular Kepler orbit validated on `soil_core::Octree` with a `theta = 4.0` negative control.
 
 use soil_core::Octree;
 
@@ -124,8 +111,8 @@ fn integrate(theta: f64, dt: f64, periods: f64) -> RunResult {
 
     for step in 1..=steps {
         for (body, a) in bodies.iter_mut().zip(&acc) {
-            for k in 0..3 {
-                body.vel[k] += 0.5 * dt * a[k];
+            for (k, &ak) in a.iter().enumerate() {
+                body.vel[k] += 0.5 * dt * ak;
                 body.pos[k] += dt * body.vel[k];
             }
         }
@@ -133,8 +120,8 @@ fn integrate(theta: f64, dt: f64, periods: f64) -> RunResult {
         acc = accelerations(&bodies, theta);
 
         for (body, a) in bodies.iter_mut().zip(&acc) {
-            for k in 0..3 {
-                body.vel[k] += 0.5 * dt * a[k];
+            for (k, &ak) in a.iter().enumerate() {
+                body.vel[k] += 0.5 * dt * ak;
             }
         }
 

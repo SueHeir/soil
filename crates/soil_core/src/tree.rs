@@ -490,8 +490,9 @@ mod tests {
 
     #[test]
     fn every_atom_lands_in_exactly_one_leaf() {
-        let pts = random_points(500, 1);
-        let tree = Octree::build(&pts, 8, 20);
+        let (n, leaf_max) = if cfg!(miri) { (40, 4) } else { (500, 20) };
+        let pts = random_points(n, 1);
+        let tree = Octree::build(&pts, 8, leaf_max);
         // ordered_atoms is a permutation of 0..n
         let mut seen = vec![false; pts.len()];
         for &a in tree.ordered_atoms() {
@@ -505,8 +506,9 @@ mod tests {
 
     #[test]
     fn near_pairs_matches_brute_force_partial_cutoff() {
-        let pts = random_points(400, 2);
-        let tree = Octree::build(&pts, 6, 20);
+        let (n, leaf_max) = if cfg!(miri) { (36, 4) } else { (400, 20) };
+        let pts = random_points(n, 2);
+        let tree = Octree::build(&pts, 6, leaf_max);
         for &cutoff in &[0.05, 0.1, 0.2, 0.37] {
             let got = sorted(tree.near_pairs(&pts, cutoff));
             let want = sorted(brute_pairs(&pts, cutoff));
@@ -516,8 +518,9 @@ mod tests {
 
     #[test]
     fn near_pairs_reproduces_full_all_pairs_set() {
-        let pts = random_points(300, 3);
-        let tree = Octree::build(&pts, 5, 20);
+        let (n, leaf_max) = if cfg!(miri) { (30, 4) } else { (300, 20) };
+        let pts = random_points(n, 3);
+        let tree = Octree::build(&pts, 5, leaf_max);
         // Cutoff beyond the diameter → every pair is "near".
         let got = tree.near_pairs(&pts, 100.0);
         assert_eq!(got.len(), pts.len() * (pts.len() - 1) / 2);
@@ -526,8 +529,9 @@ mod tests {
 
     #[test]
     fn far_field_partition_covers_every_source_once() {
-        let pts = random_points(600, 4);
-        let tree = Octree::build(&pts, 8, 20);
+        let (n, leaf_max) = if cfg!(miri) { (40, 4) } else { (600, 20) };
+        let pts = random_points(n, 4);
+        let tree = Octree::build(&pts, 8, leaf_max);
         let (mut near, mut far) = (Vec::new(), Vec::new());
         for &theta in &[0.2, 0.5, 0.8] {
             for i in 0..pts.len() {
@@ -556,10 +560,11 @@ mod tests {
 
     #[test]
     fn monopoles_conserve_weight_and_centroid_at_root() {
-        let pts = random_points(500, 5);
+        let (n, leaf_max) = if cfg!(miri) { (40, 4) } else { (500, 20) };
+        let pts = random_points(n, 5);
         let mut rng = StdRng::seed_from_u64(99);
         let weights: Vec<f64> = (0..pts.len()).map(|_| rng.random::<f64>() + 0.1).collect();
-        let tree = Octree::build(&pts, 8, 20);
+        let tree = Octree::build(&pts, 8, leaf_max);
         let mono = tree.monopoles(&pts, &weights);
         let root = &mono[tree.root()];
         let total_w: f64 = weights.iter().sum();

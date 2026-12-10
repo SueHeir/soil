@@ -458,4 +458,25 @@ mod tests {
         assert!(partners.contains(&20));
         assert!(partners.contains(&30));
     }
+
+    #[test]
+    fn apply_permutation_reorders_bond_lists_in_place() {
+        let mut store = make_store_with_bonds();
+        // SAFETY: test exercises `BondStore` standalone with a valid permutation over its prefix.
+        unsafe { store.apply_permutation(&[2, 0, 1], 3) };
+        assert!(store.has_bond(0, 20));
+        assert!(store.has_bond(1, 20));
+        assert!(store.has_bond(2, 10));
+        assert!(store.has_bond(2, 30));
+        assert!(store.bonds[3].is_empty());
+
+        let mut visited = Vec::new();
+        // SAFETY: test exercises `BondStore` standalone with the inverse permutation over `0..3`.
+        unsafe { store.apply_permutation_with_scratch(&[1, 2, 0], 3, &mut visited) };
+        assert!(store.has_bond(0, 20));
+        assert!(store.has_bond(1, 10));
+        assert!(store.has_bond(1, 30));
+        assert!(store.has_bond(2, 20));
+        assert!(store.bonds[3].is_empty());
+    }
 }

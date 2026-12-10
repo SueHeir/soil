@@ -1061,6 +1061,7 @@ hi = 0.01"#;
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "10_000-attempt rejection loop is slow under Miri")]
     fn test_disjoint_intersect_random_returns_bounded_error() {
         let r = Region::Intersect {
             regions: vec![

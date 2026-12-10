@@ -8,7 +8,7 @@ use std::{
 };
 
 use grass_scheduler::SystemParam;
-use soil_core::{Atom, AtomData, AtomDataRegistry, ParticleStore, ParticlesWith, Read, Write};
+use soil_core::{Atom, AtomDataRegistry, ParticleStore, ParticlesWith, Read, Write};
 use soil_derive::AtomData as DeriveAtomData;
 
 struct CountingAllocator;

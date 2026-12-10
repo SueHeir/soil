@@ -373,16 +373,47 @@ fn restart_file_roundtrip_case(format: &str) {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "requires host filesystem access disabled under Miri isolation"
+)]
 fn substrate_restart_roundtrip_bincode_bit_identical() {
     restart_file_roundtrip_case("bincode");
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "requires host filesystem access disabled under Miri isolation"
+)]
 fn substrate_restart_roundtrip_json_bit_identical() {
     restart_file_roundtrip_case("json");
 }
 
 #[test]
+fn substrate_restart_in_memory_roundtrip_bit_identical() {
+    let (src, src_reg) = build_source();
+    let step = 128usize;
+    let data = RestartData::from_atoms(&src, &src_reg, step);
+
+    let bin_bytes = bincode::serialize(&data).expect("serialize bincode");
+    let bin_back: RestartData = bincode::deserialize(&bin_bytes).expect("deserialize bincode");
+    assert_eq!(bin_back.total_cycle, step);
+    let (dst_bin, dst_bin_reg) = restore_from_restart(&bin_back);
+    assert_restart_fields_bit_identical(&src, &src_reg, &dst_bin, &dst_bin_reg);
+
+    let json_bytes = serde_json::to_vec(&data).expect("serialize json");
+    let json_back: RestartData = serde_json::from_slice(&json_bytes).expect("deserialize json");
+    assert_eq!(json_back.total_cycle, step);
+    let (dst_json, dst_json_reg) = restore_from_restart(&json_back);
+    assert_restart_fields_bit_identical(&src, &src_reg, &dst_json, &dst_json_reg);
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "requires host filesystem access disabled under Miri isolation"
+)]
 fn production_read_restart_constructs_complete_zero_image_rows() {
     let (src, src_reg) = build_source();
     assert!(src.image.iter().any(|&image| image != [0; 3]));
@@ -543,6 +574,10 @@ fn substrate_migration_across_domain_boundary_bit_identical() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "requires host filesystem access disabled under Miri isolation"
+)]
 fn substrate_restart_and_migration_roundtrip() {
     restart_file_roundtrip_case("bincode");
     substrate_migration_across_domain_boundary_bit_identical();

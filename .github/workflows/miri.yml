@@ -1,0 +1,47 @@
+name: Miri
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  miri:
+    name: Miri UB check (non-MPI crates, precision-double)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri
+
+      - name: Miri test (Stacked Borrows)
+        run: >
+          cargo +nightly miri test
+          -p soil_core
+          -p soil_deform
+          -p soil_fixes
+          -p soil_print
+          -p soil_verlet
+          --no-default-features
+          --features precision-double
+
+      - name: Miri test unsafe paths (Tree Borrows)
+        env:
+          MIRIFLAGS: -Zmiri-tree-borrows
+        run: >
+          cargo +nightly miri test
+          -p soil_core
+          --test miri_unsafe_paths
+          --no-default-features
+          --features precision-double

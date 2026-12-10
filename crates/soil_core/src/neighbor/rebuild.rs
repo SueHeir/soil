@@ -2,29 +2,38 @@
 
 use grass_scheduler::prelude::*;
 
-use super::Neighbor;
+use super::{real_to_f64, real_vec3, Neighbor};
 use crate::{Atom, CommResource, CommState};
 
-/// Helper: save current positions for displacement-based rebuild check.
-/// Saves local atom positions and all atom tags (including ghosts) for identity tracking.
+/// Snapshots local positions and cutoff radii for displacement-based rebuild checks.
 pub(super) fn save_build_positions(atoms: &Atom, neighbor: &mut Neighbor) {
     let nlocal = atoms.nlocal as usize;
     neighbor.last_build_pos.resize(nlocal, [0.0; 3]);
     neighbor.last_build_radius.resize(nlocal, 0.0);
-    // atoms.pos is `Real` (f32 under mixed/single); snapshot is kept in f64 for the
-    // displacement check, so widen on copy rather than bulk copy_from_slice.
-    for i in 0..nlocal {
-        let p = atoms.pos[i];
-        neighbor.last_build_pos[i] = [p[0] as f64, p[1] as f64, p[2] as f64];
-        neighbor.last_build_radius[i] = atoms.cutoff_radius[i] as f64;
+    for ((dst_pos, dst_rad), (&src_pos, &src_rad)) in neighbor
+        .last_build_pos
+        .iter_mut()
+        .zip(&mut neighbor.last_build_radius)
+        .zip(
+            atoms.pos[..nlocal]
+                .iter()
+                .zip(&atoms.cutoff_radius[..nlocal]),
+        )
+    {
+        *dst_pos = real_vec3(src_pos);
+        *dst_rad = real_to_f64(src_rad);
     }
     neighbor.last_build_total = atoms.len();
     neighbor.steps_since_build = 0;
-    let (min_skin, max_skin) = atoms.cutoff_radius[..nlocal]
-        .iter()
-        .fold((f64::MAX, f64::MIN), |(mn, mx), &s| {
-            (mn.min(s as f64), mx.max(s as f64))
-        });
+    neighbor.has_built = true;
+
+    let (min_skin, max_skin) =
+        atoms.cutoff_radius[..nlocal]
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(mn, mx), &s| {
+                let sf = real_to_f64(s);
+                (mn.min(sf), mx.max(sf))
+            });
     neighbor.cached_min_skin = min_skin;
     if (max_skin - min_skin).abs() < 1e-15 {
         let cutoff = 2.0 * min_skin * neighbor.skin_fraction;
@@ -34,37 +43,30 @@ pub(super) fn save_build_positions(atoms: &Atom, neighbor: &mut Neighbor) {
     }
 }
 
-/// Helper: check displacement threshold
 fn displacement_exceeded(atoms: &Atom, neighbor: &Neighbor) -> bool {
     let budget_fraction = (neighbor.skin_fraction - 1.0).max(0.0);
-    // Minimum-image convention for periodic axes: when an atom wraps across a
-    // periodic boundary, the raw displacement is ~box_size, but the physical
-    // displacement is small. forward_comm recomputes per-atom periodic offsets
-    // so ghost positions stay correct after PBC wrapping.
     let [bx, by, bz] = neighbor.pbc_box;
     let [px, py, pz] = neighbor.pbc_flags;
     let n = neighbor.last_build_pos.len();
 
     if px && py && pz {
-        // Fully-periodic fast path (the common case): branchless nearest-image
-        // `d - box * round(d/box)` with an FMA reduction. No per-axis `if`, so the
-        // straight-line body auto-vectorizes; `round` lowers to a single rounding
-        // instruction. Equivalent to the per-axis branch form for any physical
-        // per-step displacement (which is << half a box).
+        // Branchless minimum-image displacement for auto-vectorization.
         let ibx = 1.0 / bx;
         let iby = 1.0 / by;
         let ibz = 1.0 / bz;
-        for idx in 0..n {
-            let p = unsafe { *atoms.pos.get_unchecked(idx) };
-            let q = unsafe { *neighbor.last_build_pos.get_unchecked(idx) };
-            let mut dx = p[0] as f64 - q[0];
-            let mut dy = p[1] as f64 - q[1];
-            let mut dz = p[2] as f64 - q[2];
+        for (((&p, &q), &radius), &cur_radius) in atoms.pos[..n]
+            .iter()
+            .zip(&neighbor.last_build_pos[..n])
+            .zip(&neighbor.last_build_radius[..n])
+            .zip(&atoms.cutoff_radius[..n])
+        {
+            let mut dx = real_to_f64(p[0]) - q[0];
+            let mut dy = real_to_f64(p[1]) - q[1];
+            let mut dz = real_to_f64(p[2]) - q[2];
             dx -= bx * (dx * ibx).round();
             dy -= by * (dy * iby).round();
             dz -= bz * (dz * ibz).round();
-            let radius = unsafe { *neighbor.last_build_radius.get_unchecked(idx) };
-            if (atoms.cutoff_radius[idx] as f64 - radius).abs() > 1e-15 {
+            if (real_to_f64(cur_radius) - radius).abs() > 1e-15 {
                 return true;
             }
             let budget = budget_fraction * radius;
@@ -75,14 +77,18 @@ fn displacement_exceeded(atoms: &Atom, neighbor: &Neighbor) -> bool {
         return false;
     }
 
-    // General path: mixed / non-periodic axes, per-axis single-image correction.
     let hbx = bx * 0.5;
     let hby = by * 0.5;
     let hbz = bz * 0.5;
-    for idx in 0..n {
-        let mut dx = atoms.pos[idx][0] as f64 - neighbor.last_build_pos[idx][0];
-        let mut dy = atoms.pos[idx][1] as f64 - neighbor.last_build_pos[idx][1];
-        let mut dz = atoms.pos[idx][2] as f64 - neighbor.last_build_pos[idx][2];
+    for (((&p, &q), &radius), &cur_radius) in atoms.pos[..n]
+        .iter()
+        .zip(&neighbor.last_build_pos[..n])
+        .zip(&neighbor.last_build_radius[..n])
+        .zip(&atoms.cutoff_radius[..n])
+    {
+        let mut dx = real_to_f64(p[0]) - q[0];
+        let mut dy = real_to_f64(p[1]) - q[1];
+        let mut dz = real_to_f64(p[2]) - q[2];
         if px {
             if dx > hbx {
                 dx -= bx;
@@ -104,8 +110,7 @@ fn displacement_exceeded(atoms: &Atom, neighbor: &Neighbor) -> bool {
                 dz += bz;
             }
         }
-        let radius = neighbor.last_build_radius[idx];
-        if (atoms.cutoff_radius[idx] as f64 - radius).abs() > 1e-15 {
+        if (real_to_f64(cur_radius) - radius).abs() > 1e-15 {
             return true;
         }
         let budget = budget_fraction * radius;
@@ -116,32 +121,44 @@ fn displacement_exceeded(atoms: &Atom, neighbor: &Neighbor) -> bool {
     false
 }
 
-/// Helper: check if a rebuild is needed based on atom count change,
-/// step count, and displacement since last build.
 fn needs_rebuild(atoms: &Atom, neighbor: &Neighbor, comm_state: &CurrentState<CommState>) -> bool {
     let nlocal = atoms.nlocal as usize;
-    // Always rebuild on first call or local atom count change
-    if neighbor.last_build_pos.len() != nlocal
+    if !neighbor.has_built
+        || neighbor.last_build_pos.len() != nlocal
         || neighbor.last_build_radius.len() != nlocal
-        || nlocal == 0
     {
         return true;
     }
-    // If state is FullRebuild, a full rebuild was requested (first step,
-    // or decide_rebuild detected displacement exceeded threshold).
     if comm_state.0 == CommState::FullRebuild {
         return true;
     }
 
     if neighbor.every == 0 {
-        // Displacement-based only
         displacement_exceeded(atoms, neighbor)
     } else if neighbor.check {
-        // Every N steps OR displacement exceeded
         neighbor.steps_since_build >= neighbor.every || displacement_exceeded(atoms, neighbor)
     } else {
-        // Every N steps only (no displacement check)
         neighbor.steps_since_build >= neighbor.every
+    }
+}
+
+/// Checks rebuild criteria collectively across MPI ranks and switches `CommState` to `FullRebuild` if any rank triggers.
+pub fn decide_rebuild(
+    atoms: Res<Atom>,
+    mut neighbor: ResMut<Neighbor>,
+    comm: Res<CommResource>,
+    mut comm_state: ResMut<CurrentState<CommState>>,
+) {
+    let local_needs = if needs_rebuild(&atoms, &neighbor, &comm_state) {
+        1.0
+    } else {
+        0.0
+    };
+    let global_needs = comm.all_reduce_sum_f64(local_needs);
+    if global_needs > 0.0 {
+        comm_state.0 = CommState::FullRebuild;
+    } else {
+        neighbor.steps_since_build += 1;
     }
 }
 
@@ -149,6 +166,11 @@ fn needs_rebuild(atoms: &Atom, neighbor: &Neighbor, comm_state: &CurrentState<Co
 mod tests {
     use super::*;
     use crate::Real;
+
+    #[allow(clippy::unnecessary_cast)]
+    fn real(v: f64) -> Real {
+        v as Real
+    }
 
     fn atom_with_radii(radii: &[f64]) -> Atom {
         let mut atoms = Atom::new();
@@ -167,13 +189,13 @@ mod tests {
         neighbor.skin_fraction = 1.5;
         save_build_positions(&atoms, &mut neighbor);
 
-        atoms.pos[1][0] += 0.20 as Real;
+        atoms.pos[1][0] += real(0.20);
         assert!(
             !displacement_exceeded(&atoms, &neighbor),
             "large atom should not rebuild at the small atom's displacement budget"
         );
 
-        atoms.pos[0][0] += 0.051 as Real;
+        atoms.pos[0][0] += real(0.051);
         assert!(
             displacement_exceeded(&atoms, &neighbor),
             "small atom should still rebuild when its own budget is exceeded"
@@ -187,7 +209,7 @@ mod tests {
         neighbor.skin_fraction = 1.2;
         save_build_positions(&atoms, &mut neighbor);
 
-        atoms.cutoff_radius[0] = 0.6 as Real;
+        atoms.cutoff_radius[0] = real(0.6);
         assert!(displacement_exceeded(&atoms, &neighbor));
     }
 
@@ -197,53 +219,35 @@ mod tests {
         let mut neighbor = Neighbor::new();
         neighbor.skin_fraction = 1.5;
         save_build_positions(&atoms, &mut neighbor);
-        atoms.pos[1][0] += 0.20 as Real;
+        atoms.pos[1][0] += real(0.20);
 
         let state = CurrentState(CommState::CommunicateOnly);
         assert!(!needs_rebuild(&atoms, &neighbor, &state));
     }
-}
 
-/// Runs at PostInitialIntegration before remove_ghost_atoms.
-/// Gated by `run_if(in_state(CommState::CommunicateOnly))` — only checks when
-/// the neighbor list is still considered valid.
-///
-/// Checks displacement to decide if a full rebuild is needed this step.
-/// If so, sets CommState to FullRebuild so that remove_ghost_atoms / exchange /
-/// full borders all run.
-///
-/// Uses all_reduce to ensure ALL ranks agree — if any rank needs a rebuild,
-/// all ranks do the full rebuild (required for MPI send/recv pattern matching).
-pub fn decide_rebuild(
-    atoms: Res<Atom>,
-    mut neighbor: ResMut<Neighbor>,
-    comm: Res<CommResource>,
-    mut comm_state: ResMut<CurrentState<CommState>>,
-) {
-    let local_needs = if needs_rebuild(&atoms, &neighbor, &comm_state) {
-        1.0
-    } else {
-        0.0
-    };
-    // NOTE: we intentionally do NOT force a full rebuild just because an atom
-    // drifted outside the global box (about to wrap a periodic boundary) or
-    // outside its subdomain (about to migrate). The neighbor skin exists exactly
-    // so atoms can drift a little out of bounds between rebuilds. Coordinate
-    // wrapping is now done cheaply every step by `pbc` (runs in both
-    // CommunicateOnly and FullRebuild), and ghost positions for such drifted /
-    // wrapped atoms are kept correct by `forward_comm_borders` (it re-sends each
-    // ghost's owner position plus the swap's FIXED `periodic_offset` from the
-    // last rebuild — see `pack_forward_into`; the offset is deliberately NOT
-    // recomputed per atom, so a wrapped owner's ghost stays continuous). MPI
-    // migration (`exchange`) still only happens on a scheduled FullRebuild; a
-    // wrapped-but-not-yet-migrated atom stays within skin of the boundary and is
-    // served by the ghost mechanism until then — standard DEM. Forcing a rebuild
-    // here made binning fire every step in a dense periodic box (the perf bug).
-    // Any rank needing rebuild forces all ranks to rebuild
-    let global_needs = comm.all_reduce_sum_f64(local_needs);
-    if global_needs > 0.0 {
-        comm_state.0 = CommState::FullRebuild;
-    } else {
-        neighbor.steps_since_build += 1;
+    #[test]
+    fn empty_rank_rebuilds_only_before_first_build_or_atom_arrival() {
+        let mut atoms = atom_with_radii(&[]);
+        let mut neighbor = Neighbor::new();
+        let state = CurrentState(CommState::CommunicateOnly);
+
+        assert!(
+            needs_rebuild(&atoms, &neighbor, &state),
+            "never-built empty rank must trigger initial build"
+        );
+
+        save_build_positions(&atoms, &mut neighbor);
+        assert!(
+            !needs_rebuild(&atoms, &neighbor, &state),
+            "empty rank must not force FullRebuild on every step after building"
+        );
+
+        atoms.push_test_atom(0, [0.0, 0.0, 0.0], 0.5, 1.0);
+        atoms.nlocal = 1;
+        atoms.natoms = 1;
+        assert!(
+            needs_rebuild(&atoms, &neighbor, &state),
+            "atom arrival on previously empty rank must trigger rebuild"
+        );
     }
 }

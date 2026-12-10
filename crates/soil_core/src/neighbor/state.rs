@@ -3,117 +3,93 @@
 use super::NeighborDistanceKernel;
 
 /// Neighbor list state: CSR indices, bin grid, and rebuild tracking.
-///
-/// The primary output is the CSR neighbor list stored in [`neighbor_offsets`](Self::neighbor_offsets)
-/// and [`neighbor_indices`](Self::neighbor_indices). Use [`pairs()`](Self::pairs) to iterate
-/// over `(i, j)` neighbor pairs.
 pub struct Neighbor {
-    /// Multiplier on pairwise cutoff: pair cutoff = `(r_i + r_j) * skin_fraction`.
-    /// Values > 1.0 add a "skin" buffer to reduce rebuild frequency.
+    /// Multiplier on pairwise cutoff: `(r_i + r_j) * skin_fraction`.
     pub skin_fraction: f64,
-    /// CSR row offsets: `neighbor_offsets[i]..neighbor_offsets[i+1]` gives the range
-    /// of neighbor indices for local atom `i`. Length = `nlocal + 1`.
+    /// CSR row offsets (`len == nlocal + 1`); `neighbor_offsets[i]..neighbor_offsets[i+1]` is atom `i`'s slice.
     pub neighbor_offsets: Vec<u32>,
-    /// CSR column indices: flat array of neighbor atom indices (local or ghost).
+    /// CSR column indices (local or ghost atom indices).
     pub neighbor_indices: Vec<u32>,
-    /// User-configured minimum bin size (may be increased to match cutoff).
+    /// Minimum bin size configured by `[neighbor] bin_size`.
     pub bin_min_size: f64,
-    /// Actual bin dimensions in each axis `[bx, by, bz]`, computed from domain / bin count.
+    /// Actual bin dimensions `[bx, by, bz]`.
     pub bin_size: [f64; 3],
-    /// Number of bins in each axis `[nx, ny, nz]` (including ghost layers).
+    /// Number of bins `[nx, ny, nz]` including ghost layers.
     pub bin_count: [i32; 3],
-    /// Saved atom positions from the last neighbor build, for displacement checking.
+    /// Local atom positions saved at the last neighbor build.
     pub last_build_pos: Vec<[f64; 3]>,
-    /// Saved local atom cutoff radii from the last neighbor build. Displacement
-    /// budgets are tied to the radius used to build the current list.
+    /// Local atom cutoff radii saved at the last neighbor build.
     pub last_build_radius: Vec<f64>,
-    /// Number of timesteps since the last neighbor list rebuild.
+    /// Steps elapsed since the last neighbor list rebuild.
     pub steps_since_build: usize,
     /// Total atom count (local + ghost) at the last neighbor build.
     pub last_build_total: usize,
-    /// Full simulation box dimensions `[Lx, Ly, Lz]` for minimum-image displacement checks.
+    /// Full simulation box lengths `[Lx, Ly, Lz]` for minimum-image displacement checks.
     pub pbc_box: [f64; 3],
-    /// Which axes have periodic boundary conditions.
+    /// Periodic boundary flags per axis.
     pub pbc_flags: [bool; 3],
-    /// Full stencil: flat cell offsets `dx*ny*nz + dy*nz + dz` for all neighbor cells
-    /// within cutoff distance (both forward and backward).
+    /// Full stencil of row-major cell offsets within cutoff.
     pub bin_stencil: Vec<i32>,
-    /// Forward-only stencil: cell offsets with `offset > 0`, used for half-neighbor-list
-    /// construction to avoid counting each pair twice.
+    /// Forward-only stencil (`offset > 0`) for half neighbor lists.
     pub bin_stencil_forward: Vec<i32>,
-    /// Full-list stencil excluding the self-cell offset. Used when `newton = false`
-    /// so the offset-zero case is handled by the dedicated self-cell scan instead
-    /// of being checked in the neighbor-cell loop.
+    /// Full stencil excluding offset 0 for full neighbor lists.
     pub bin_stencil_nonself: Vec<i32>,
-    /// Whether the self-cell (offset 0) passes the stencil distance test.
+    /// Whether the self cell (offset 0) is included in the stencil.
     pub bin_stencil_self: bool,
-    /// Lower-left corner of the bin grid, offset by ghost layers from `sub_domain_low`.
+    /// Lower-left corner of the bin grid including ghost layers.
     pub bin_origin: [f64; 3],
-    /// Total number of bin cells: `nx * ny * nz` (including ghost layers).
+    /// Total number of bin cells (`nx * ny * nz`).
     pub bin_total_cells: usize,
-    /// Rebuild every N steps (0 = displacement-based only).
+    /// Rebuild every N steps (`0` = displacement-based only).
     pub every: usize,
-    /// When true and `every > 0`, also check displacement threshold each step.
+    /// Whether to also check displacement when `every > 0`.
     pub check: bool,
-    /// Communication cutoff for ghost atoms: `pair_cutoff + 2 * displacement_buffer`.
+    /// Communication cutoff for ghost atoms.
     pub ghost_cutoff: f64,
-    /// Smallest cutoff radius among local atoms, cached at rebuild time for
-    /// diagnostics and uniform-cutoff fast-path setup.
+    /// Smallest local cutoff radius cached at the last rebuild.
     pub cached_min_skin: f64,
-    /// Reorder atoms by spatial bin every N steps for cache locality (0 = disabled).
+    /// Reorder local atoms by spatial bin every N steps (`0` = disabled).
     pub sort_every: usize,
     /// Steps elapsed since the last spatial sort.
     pub sort_counter: usize,
-    /// Per-atom bin cell index (reused across rebuilds to avoid allocation).
+    /// Reusable per-atom bin cell buffer.
     pub bin_atom_cell: Vec<u32>,
-    /// Per-cell atom count, then reused as write cursor during CSR construction.
+    /// Reusable per-cell count and write-cursor buffer.
     pub bin_count_arr: Vec<u32>,
-    /// CSR bin offsets: `bin_start[c]..bin_start[c+1]` gives sorted atom range for cell `c`.
+    /// CSR bin offsets (`bin_start[c]..bin_start[c+1]` is cell `c`'s atom range).
     pub bin_start: Vec<u32>,
-    /// Atoms sorted by bin cell (indices into the atom arrays).
+    /// Atom indices sorted by bin cell.
     pub bin_sorted_atoms: Vec<u32>,
-    /// Inverse of `bin_sorted_atoms`: position of atom `i` within `bin_sorted_atoms`.
-    /// Used for self-cell skip optimization (start scanning after atom `i`).
+    /// Inverse of `bin_sorted_atoms`: position of atom `i` in `bin_sorted_atoms`.
     pub bin_atom_sorted_idx: Vec<u32>,
-    /// Positions reordered by bin for cache-friendly inner loop access.
+    /// Atom positions reordered by bin for inner-loop cache locality.
     pub bin_sorted_pos: Vec<[f64; 3]>,
-    /// Scratch for the O(N) counting sort in `sort_atoms_by_bin`, reused across
-    /// rebuilds. Dedicated (not shared with the `bin_*` build buffers) so the
-    /// spatial sort stays decoupled from the neighbor build.
+    /// Scratch per-atom cell buffer for spatial sorting.
     pub sort_cell: Vec<u32>,
-    /// Per-cell atom counts for the spatial-sort counting sort (companion to `sort_cell`).
+    /// Scratch per-cell counts for spatial sorting.
     pub sort_counts: Vec<u32>,
-    /// Permutation produced by the spatial sort, applied to the atom arrays.
+    /// Scratch permutation buffer for spatial sorting.
     pub sort_perm: Vec<usize>,
-    /// Scratch positions used while building the spatial-sort permutation.
+    /// Scratch positions for permuting `last_build_pos`.
     pub sort_pos_scratch: Vec<[f64; 3]>,
-    /// Scratch cutoff radii used while applying the same spatial-sort permutation
-    /// to the saved rebuild state.
+    /// Scratch radii for permuting `last_build_radius`.
     pub sort_radius_scratch: Vec<f64>,
-    /// Cycle-visited scratch reused while applying the spatial-sort permutation
-    /// to `Atom` fields and all registered `AtomData` extension columns.
+    /// Scratch visited flags for in-place permutation cycles.
     pub sort_permutation_visited: Vec<bool>,
-    /// N2: post-permute local cell indices written by `sort_atoms_by_bin`, so the
-    /// neighbor build doesn't recompute the cell for every local atom (it already
-    /// did, identically, when sorting). Only the boundary ghosts are binned in the
-    /// build. `local_cells_valid` gates reuse: it's set true only when the sort ran
-    /// and populated this for the current `nlocal`, and cleared once the build
-    /// consumes it (so a build with no preceding sort falls back to computing all).
+    /// Post-permutation local cell indices cached by `sort_atoms_by_bin`.
     pub sorted_local_cell: Vec<u32>,
-    /// `true` when `sorted_local_cell` was populated by a sort for the current
-    /// `nlocal` and may be reused by the build; cleared once the build consumes it.
+    /// Whether `sorted_local_cell` is valid for reuse in the next neighbor build.
     pub local_cells_valid: bool,
-    /// When all atoms share the same cutoff radius, cache `(2 * r * skin_fraction)²`
-    /// to skip per-pair cutoff computation. `None` for polydisperse systems.
+    /// Cached `(2 * r * skin_fraction)^2` when all local atoms share one cutoff radius.
     pub cached_uniform_cutoff_sq: Option<f64>,
-    /// Max pairwise cutoff from `neighbor_setup`, needed when recomputing bins
-    /// after shrink-wrap domain changes.
+    /// Maximum pairwise cutoff cached by `neighbor_setup`.
     pub cached_max_cutoff: f64,
-    /// Newton's third law optimization: `true` = half neighbor list + reverse comm,
-    /// `false` = full neighbor list, skip reverse comm.
+    /// Newton's third law mode (`true` = half list + reverse comm, `false` = full list).
     pub newton: bool,
     /// Distance-filter kernel selected for neighbor construction.
     pub distance_kernel: NeighborDistanceKernel,
+    /// Distinguishes a never-built neighbor state from one built with `nlocal == 0`.
+    pub(super) has_built: bool,
 }
 
 impl Default for Neighbor {
@@ -123,10 +99,7 @@ impl Default for Neighbor {
 }
 
 impl Neighbor {
-    /// Creates a new `Neighbor` with default values.
-    ///
-    /// All arrays start empty; the bin grid and stencil are computed during
-    /// [`neighbor_setup`] after the simulation domain and atom data are available.
+    /// Creates an empty `Neighbor` populated later by [`neighbor_setup`](super::neighbor_setup).
     pub fn new() -> Self {
         Neighbor {
             skin_fraction: 1.0,
@@ -171,16 +144,12 @@ impl Neighbor {
             cached_max_cutoff: 0.0,
             newton: true,
             distance_kernel: NeighborDistanceKernel::Scalar,
+            has_built: false,
         }
     }
 }
 
-/// Classify each LOCAL atom as **boundary** (has at least one ghost neighbour,
-/// index >= `nlocal`) or **interior** (all neighbours local). Building block for
-/// interior/boundary overlap (roadmap step 4): interior forces need no fresh
-/// ghosts, so they can be computed while the halo exchange is in flight; boundary
-/// forces are finished once the ghosts land. Returns a `nlocal`-length mask
-/// (`true` = boundary).
+/// Returns an `nlocal`-length mask where `true` marks local atoms with at least one ghost neighbor (`j >= nlocal`).
 pub fn classify_boundary_atoms(neighbor: &Neighbor, nlocal: usize) -> Vec<bool> {
     let off = &neighbor.neighbor_offsets;
     let idx = &neighbor.neighbor_indices;

@@ -1,10 +1,4 @@
 //! Typed, zero-copy access to registered particle extensions in systems.
-//!
-//! [`ParticlesWith`] is deliberately a *view factory*, not a container for
-//! [`Ref`]s.  A scheduler system calls [`ParticlesWith::with`] and receives
-//! its requested structure-of-arrays views for the duration of that closure.
-//! That makes the nested extension borrows provably shorter than the scheduler
-//! resource borrow without copying columns or extending a `RefCell` lifetime.
 
 use std::{
     any::{Any, TypeId},
@@ -341,7 +335,8 @@ mod tests {
 
     #[test]
     fn running_system_receives_tuple_and_optional_views() {
-        fn update(query: ParticlesWith<'_, (Write<A>, Read<B>, Optional<Read<C>>)>) {
+        type UpdateQuery<'a> = ParticlesWith<'a, (Write<A>, Read<B>, Optional<Read<C>>)>;
+        fn update(query: UpdateQuery<'_>) {
             query.with(|(mut a, b, c)| {
                 assert!(c.is_none());
                 a.values[0] = b.values[0] + 5.0;

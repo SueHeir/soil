@@ -6,7 +6,10 @@ use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 use serde::Deserialize;
 
-use crate::{Atom, Config, ParticleSimScheduleSet, Region, ScheduleSetupSet, StageOverrides};
+use crate::{
+    precision::real_to_f64, Atom, Config, ParticleSimScheduleSet, Region, ScheduleSetupSet,
+    StageOverrides,
+};
 
 // ── Config ──────────────────────────────────────────────────────────────────
 
@@ -156,7 +159,6 @@ pub fn group_includes(mask: Option<&[bool]>, i: usize) -> bool {
 
 // ── Membership evaluation ───────────────────────────────────────────────────
 
-/// Evaluate whether atom `i` matches a group definition (AND-combine all criteria).
 fn evaluate_membership(def: &GroupDef, atoms: &Atom, i: usize) -> bool {
     if let Some(ref types) = def.atom_types {
         if !types.contains(&atoms.atom_type[i]) {
@@ -164,9 +166,8 @@ fn evaluate_membership(def: &GroupDef, atoms: &Atom, i: usize) -> bool {
         }
     }
     if let Some(ref r) = def.region {
-        // `pos` is `Real` (f32 in mixed/single); regions are defined in f64.
         let p = atoms.pos[i];
-        if !r.contains(&[p[0] as f64, p[1] as f64, p[2] as f64]) {
+        if !r.contains(&[real_to_f64(p[0]), real_to_f64(p[1]), real_to_f64(p[2])]) {
             return false;
         }
     }

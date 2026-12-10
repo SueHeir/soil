@@ -1,9 +1,4 @@
-//! Standard Verlet-style schedule phases for particle simulations (MD/DEM).
-//!
-//! These enums define the execution order for a velocity-Verlet integration loop.
-//! Other domains (e.g. CFD) can define their own schedule phases by implementing
-//! [`ScheduleSet`](grass_scheduler::ScheduleSet) on a custom enum (or using
-//! `#[derive(ScheduleSet)]`).
+//! Standard velocity-Verlet schedule phases for particle simulations.
 
 /// Execution phase within each timestep (the run loop).
 ///
@@ -51,17 +46,9 @@ pub enum ParticleSimScheduleSet {
     PostFinalIntegration,
 }
 
-// `ScheduleSetupSet` lives in `grass_app` since it's a generic 3-phase
-// setup ordering enum. Re-exported from `soil_core::lib` so existing
-// consumers keep working unchanged.
 pub use grass_app::ScheduleSetupSet;
 
-/// Returns Verlet-specific schedule warnings for the given phase names.
-///
-/// This function is registered as the scheduler's `warning_fn` callback by a
-/// downstream plugin group (e.g. `dirt_core`'s `CorePlugins`, which is **not**
-/// defined in this crate) so that the generic scheduler can emit
-/// particle-simulation warnings without knowing about Verlet phase names directly.
+/// Return Verlet-specific schedule warnings for the given phase names.
 pub fn verlet_schedule_warnings(phase_names: &[&str]) -> Vec<String> {
     let mut warnings = Vec::new();
 
@@ -89,7 +76,7 @@ pub fn verlet_schedule_warnings(phase_names: &[&str]) -> Vec<String> {
         return warnings;
     }
 
-    let has_phase = |name: &str| -> bool { phase_names.iter().any(|n| *n == name) };
+    let has_phase = |name: &str| -> bool { phase_names.contains(&name) };
 
     // Count distinct non-Setup phase names
     let update_count: usize = phase_names

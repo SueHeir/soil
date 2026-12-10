@@ -1,56 +1,4 @@
-//! Per-atom data storage and the [`AtomData`] extension trait.
-//!
-//! This module provides:
-//! - [`Atom`]: struct-of-arrays storage for core per-atom fields (position,
-//!   velocity, force, mass, etc.)
-//! - [`AtomData`]: trait for plugin-specific per-atom extensions (e.g. radius,
-//!   angular velocity) with pack/unpack support for MPI communication
-//! - [`AtomDataRegistry`]: dynamic registry that manages all [`AtomData`]
-//!   extensions, keyed by `TypeId`
-//! - [`AtomPlugin`]: registers the [`Atom`] and [`AtomDataRegistry`] resources
-//!   and the per-step force zeroing system
-//!
-//! # Writing an `AtomData` extension
-//!
-//! A physics tier attaches its per-particle state by implementing [`AtomData`]
-//! and registering an instance with [`register_atom_data!`](crate::register_atom_data). Almost always you
-//! get the implementation for free from `#[derive(AtomData)]` (in `soil_derive`);
-//! implement the trait by hand only for irregular layouts such as
-//! [`BondStore`](crate::BondStore).
-//!
-//! ## What you must provide vs. what defaults
-//!
-//! **Mandatory** (every extension must keep its columns consistent under
-//! structural ops): [`as_any`](AtomData::as_any) /
-//! [`as_any_mut`](AtomData::as_any_mut), [`snapshot`](AtomData::snapshot),
-//! [`truncate`](AtomData::truncate),
-//! [`swap_remove`](AtomData::swap_remove), [`pack`](AtomData::pack) /
-//! [`unpack`](AtomData::unpack) (migration + restart), and
-//! [`apply_permutation`](AtomData::apply_permutation).
-//!
-//! **Defaulted** (no-ops unless your state needs them): the forward pass
-//! ([`pack_forward`](AtomData::pack_forward) /
-//! [`unpack_forward`](AtomData::unpack_forward) /
-//! [`forward_comm_size`](AtomData::forward_comm_size)), the reverse pass
-//! ([`pack_reverse`](AtomData::pack_reverse) /
-//! [`unpack_reverse`](AtomData::unpack_reverse) /
-//! [`reverse_comm_size`](AtomData::reverse_comm_size)), and
-//! [`zero`](AtomData::zero).
-//!
-//! ## The two contracts that make parallel runs correct
-//!
-//! - **forward = overwrite, reverse = accumulate.** A `#[forward]` field is
-//!   read-only replicated state a neighbor needs (radius, omega, temperature):
-//!   the owner's value is *copied over* the ghost's each exchange. A `#[reverse]`
-//!   field is a contribution computed on a ghost that must reach the owner
-//!   (force, torque, heat flux): `unpack_reverse` must `+=` into the owner, and
-//!   the field should also be `#[zero]` so it starts each step at zero.
-//! - **`*_comm_size` must equal the number of `f64`s the matching `pack_*`
-//!   pushes per atom**, or the buffer striding desyncs and ghosts read garbage.
-//!   The derive keeps these in lockstep; a hand-written impl must too.
-//!
-//! Field declaration order also defines the migration/restart wire layout, so
-//! reordering fields is a restart-format break.
+//! Per-atom SoA storage ([`Atom`]), extension trait ([`AtomData`]), and [`AtomDataRegistry`].
 
 use std::{
     any::{Any, TypeId},
@@ -59,7 +7,10 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
 };
 
-use crate::{Accum, CommState, ParticleSimScheduleSet, Real};
+use crate::{
+    precision::{accum_to_f64, real_to_f64},
+    Accum, CommState, ParticleSimScheduleSet, Real,
+};
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 
@@ -69,46 +20,7 @@ pub const ATOM_PACK_SIZE: usize = 17;
 
 // ── AtomData trait ───────────────────────────────────────────────────────────
 
-/// Register an [`AtomData`] extension with the [`AtomDataRegistry`] stored in `app`.
-///
-/// Call this from a plugin's `build()`. From then on the substrate carries the
-/// extension's columns through every migration, ghost exchange, permutation, and
-/// restart automatically. Panics if [`AtomPlugin`] has not been added yet (i.e.
-/// the [`AtomDataRegistry`] is missing).
-///
-/// # Example
-///
-/// In practice you derive [`AtomData`] (`#[derive(AtomData)]` from `soil_derive`)
-/// rather than hand-writing it, but the registration call is identical:
-///
-/// ```no_run
-/// use std::any::Any;
-/// use grass_app::prelude::*;
-/// use soil_core::{apply_permutation_in_place, register_atom_data, AtomData, AtomPlugin};
-///
-/// // A minimal extension (a real one would use `#[derive(AtomData)]`).
-/// #[derive(Default)]
-/// struct Charge { q: Vec<f64> }
-/// impl AtomData for Charge {
-///     fn as_any(&self) -> &dyn Any { self }
-///     fn as_any_mut(&mut self) -> &mut dyn Any { self }
-///     fn snapshot(&self) -> Box<dyn AtomData> { Box::new(Charge { q: self.q.clone() }) }
-///     fn len(&self) -> usize { self.q.len() }
-///     unsafe fn push_default(&mut self) { self.q.push(0.0); }
-///     unsafe fn truncate(&mut self, n: usize) { self.q.truncate(n); }
-///     unsafe fn swap_remove(&mut self, i: usize) { self.q.swap_remove(i); }
-///     fn pack(&self, i: usize, buf: &mut Vec<f64>) { buf.push(self.q[i]); }
-///     unsafe fn unpack(&mut self, buf: &[f64]) -> usize { self.q.push(buf[0]); 1 }
-///     unsafe fn apply_permutation(&mut self, perm: &[usize], n: usize) {
-///         let mut visited = Vec::new();
-///         apply_permutation_in_place(&mut self.q, perm, n, &mut visited);
-///     }
-/// }
-///
-/// let mut app = App::new();
-/// app.add_plugins(AtomPlugin);            // registers the AtomDataRegistry
-/// register_atom_data!(&mut app, Charge::default());
-/// ```
+/// Register an [`AtomData`] extension with `app`'s [`AtomDataRegistry`]. Panics if [`AtomPlugin`] was not added.
 #[macro_export]
 macro_rules! register_atom_data {
     (&mut $app:ident, $value:expr) => {
@@ -119,12 +31,7 @@ macro_rules! register_atom_data {
     };
 }
 
-/// Register an extension while deriving its required row count from the
-/// authoritative [`Atom`] resource in `app`.
-///
-/// This is the function behind [`register_atom_data!`]. It is public only so
-/// plugin crates can register data during setup; it intentionally does not
-/// accept a caller-supplied row count.
+/// Register an extension against the [`Atom`] row count stored in `app`.
 pub fn register_atom_data_in_app<T: AtomData + 'static>(app: &mut App, data: T) {
     let atom_count = if let Some(cell) = app.get_mut_resource(TypeId::of::<Atom>()) {
         cell.borrow()
@@ -286,15 +193,17 @@ pub trait AtomData: Any {
     fn zero(&mut self, _n: usize) {}
     /// Reorder atoms with caller-owned cycle scratch.
     ///
-    /// Implementations should use this when possible so spatial sorting can reuse
-    /// one scratch allocation across all registered extensions. The default keeps
-    /// older hand-written implementations source-compatible.
+    /// # Safety
+    ///
+    /// The caller must apply the same validated permutation to the core store
+    /// and every registered extension.
     unsafe fn apply_permutation_with_scratch(
         &mut self,
         perm: &[usize],
         n: usize,
         _visited: &mut Vec<bool>,
     ) {
+        // SAFETY: caller upholds the same structural alignment contract as `apply_permutation`.
         unsafe { self.apply_permutation(perm, n) };
     }
     /// Number of f64s per atom in forward comm.
@@ -376,13 +285,7 @@ impl std::fmt::Display for ParticleStoreError {
 
 impl std::error::Error for ParticleStoreError {}
 
-/// Assert the complete particle-store invariant at a phase boundary.
-///
-/// This is intentionally a debug-build check: production force and communication
-/// kernels keep their direct SoA access and do not pay a per-step scan. Boundary
-/// systems call it before handing rows to communication or rebuild code, where a
-/// violated invariant would otherwise become an indexing error far from the
-/// structural mutation that caused it.
+/// Assert the particle-store row and ownership invariant at a phase boundary in debug builds.
 #[cfg(debug_assertions)]
 pub(crate) fn debug_assert_particle_invariant(
     atoms: &Atom,
@@ -591,10 +494,6 @@ impl AtomDataRegistry {
     }
 
     /// Append one default row to every registered extension.
-    ///
-    /// This is deliberately registry-owned: a local particle may only be
-    /// created through [`ParticleStore`], which performs this operation in the
-    /// same transaction as the core SoA append.
     fn push_default_all(&self) {
         for (_, cell) in &self.stores {
             // SAFETY: called only from ParticleStore's core+extension
@@ -779,9 +678,13 @@ impl AtomDataRegistry {
         }
         for ((_, cell), buf) in self.stores.iter().zip(buffers) {
             let mut store = cell.borrow_mut();
+            // SAFETY: called inside `ParticleStore::replace_from_restart`, which
+            // snapshots extensions and restores them on any failure.
             unsafe { store.truncate(0) };
             let mut pos = 0;
             for _ in 0..expected_rows {
+                // SAFETY: called inside `ParticleStore::replace_from_restart`, which
+                // validates row counts and restores the snapshot on failure.
                 let used = unsafe { store.unpack(&buf[pos..]) };
                 if used == 0 || used > buf.len().saturating_sub(pos) {
                     return false;
@@ -989,12 +892,7 @@ pub struct Atom {
     pub image: AtomColumn<[i32; 3]>,
 }
 
-/// All core columns required to restore a local, ghost-free atom store.
-///
-/// This is deliberately an off-store transport object: its vectors may be
-/// decoded independently, but they cannot become live [`Atom`] columns until
-/// [`ParticleStore::replace_from_restart_rows`] verifies the core rows and then atomically pairs
-/// core replacement with the registered extension rows.
+/// All core columns required to restore a local, ghost-free atom store via [`ParticleStore::replace_from_restart_rows`].
 #[derive(Debug, Default)]
 pub struct LocalAtomRows {
     /// Globally unique particle tags.
@@ -1101,12 +999,7 @@ impl Atom {
     for_each_atom_vec!(impl_atom_validate_rows);
     for_each_atom_vec!(impl_atom_apply_permutation);
 
-    /// Build a complete local core replacement from decoded rows.
-    ///
-    /// The resulting store has no ghosts and derives `inv_mass`, origin indices,
-    /// and image counters instead of accepting independently mutable versions of
-    /// those structural columns.  It is intentionally not an installation API:
-    /// use [`ParticleStore::replace_from_restart`] to pair it with extensions.
+    /// Build a local, ghost-free `Atom` from decoded rows.
     fn from_local_rows(
         natoms: u64,
         dt: f64,
@@ -1173,13 +1066,12 @@ impl Atom {
         self.nghost
     }
 
-    /// Set the ownership partition for a deliberately core-only fixture.
+    /// Set the ownership partition for a core-only fixture.
     ///
     /// # Safety
     ///
     /// The caller must ensure all registered extension columns have the same
-    /// length and that `nlocal + nghost == self.len()`. Production structural
-    /// changes must go through [`ParticleStore`].
+    /// length and that `nlocal + nghost == self.len()`.
     pub unsafe fn set_layout_unchecked(&mut self, nlocal: u32, nghost: u32, natoms: u64) {
         self.nlocal = nlocal;
         self.nghost = nghost;
@@ -1191,9 +1083,9 @@ impl Atom {
         self.pos.is_empty()
     }
 
-    /// Dimension-indexed position access for comm.rs border detection.
+    /// Dimension-indexed position access for border detection.
     pub fn pos_component(&self, i: usize, dim: usize) -> f64 {
-        self.pos[i][dim] as f64
+        real_to_f64(self.pos[i][dim])
     }
 
     /// Returns the highest global tag among all stored atoms, or 0 if empty.
@@ -1217,18 +1109,18 @@ impl Atom {
     ) {
         buf.push(self.tag[i] as f64);
         buf.push(origin_index_val);
-        buf.push(self.cutoff_radius[i] as f64);
+        buf.push(real_to_f64(self.cutoff_radius[i]));
         buf.push(self.atom_type[i] as f64);
-        buf.push(self.pos[i][0] as f64 + pos_offset[0]);
-        buf.push(self.pos[i][1] as f64 + pos_offset[1]);
-        buf.push(self.pos[i][2] as f64 + pos_offset[2]);
-        buf.push(self.vel[i][0] as f64 + vel_offset[0]);
-        buf.push(self.vel[i][1] as f64 + vel_offset[1]);
-        buf.push(self.vel[i][2] as f64 + vel_offset[2]);
-        buf.push(self.force[i][0] as f64);
-        buf.push(self.force[i][1] as f64);
-        buf.push(self.force[i][2] as f64);
-        buf.push(self.mass[i] as f64);
+        buf.push(real_to_f64(self.pos[i][0]) + pos_offset[0]);
+        buf.push(real_to_f64(self.pos[i][1]) + pos_offset[1]);
+        buf.push(real_to_f64(self.pos[i][2]) + pos_offset[2]);
+        buf.push(real_to_f64(self.vel[i][0]) + vel_offset[0]);
+        buf.push(real_to_f64(self.vel[i][1]) + vel_offset[1]);
+        buf.push(real_to_f64(self.vel[i][2]) + vel_offset[2]);
+        buf.push(accum_to_f64(self.force[i][0]));
+        buf.push(accum_to_f64(self.force[i][1]));
+        buf.push(accum_to_f64(self.force[i][2]));
+        buf.push(real_to_f64(self.mass[i]));
         buf.push(self.image[i][0] as f64);
         buf.push(self.image[i][1] as f64);
         buf.push(self.image[i][2] as f64);
@@ -1305,6 +1197,7 @@ impl Atom {
     /// `ParticleStore::push_default_local`.
     #[cfg(not(test))]
     pub unsafe fn push_test_atom(&mut self, tag: u32, pos: [f64; 3], radius: f64, mass: f64) {
+        // SAFETY: caller upholds the preconditions documented on `push_test_atom`.
         unsafe { self.push_test_atom_unchecked(tag, pos, radius, mass) }
     }
 
@@ -1335,9 +1228,7 @@ impl Atom {
     }
 }
 
-/// Coordinates the structural operations which must keep `Atom` and every
-/// registered `AtomData` extension in lockstep.  It intentionally owns no data:
-/// force kernels retain direct slice access to the public SoA.
+/// Coordinates structural operations across [`Atom`] and [`AtomDataRegistry`] in lockstep.
 pub struct ParticleStore<'a> {
     atoms: &'a mut Atom,
     registry: &'a AtomDataRegistry,
@@ -1687,8 +1578,8 @@ pub fn compute_ke(atoms: &Atom, mask: Option<&[bool]>) -> f64 {
             }
         }
         let v = atoms.vel[i];
-        let (vx, vy, vz) = (v[0] as f64, v[1] as f64, v[2] as f64);
-        ke += atoms.mass[i] as f64 * (vx * vx + vy * vy + vz * vz);
+        let (vx, vy, vz) = (real_to_f64(v[0]), real_to_f64(v[1]), real_to_f64(v[2]));
+        ke += real_to_f64(atoms.mass[i]) * (vx * vx + vy * vy + vz * vz);
     }
     0.5 * ke
 }
@@ -1786,6 +1677,7 @@ mod tests {
         }
         unsafe fn apply_permutation(&mut self, perm: &[usize], n: usize) {
             let mut visited = Vec::new();
+            // SAFETY: caller upholds the `apply_permutation` alignment contract.
             unsafe { self.apply_permutation_with_scratch(perm, n, &mut visited) };
         }
         unsafe fn apply_permutation_with_scratch(
@@ -1989,6 +1881,7 @@ mod tests {
         }
         unsafe fn apply_permutation(&mut self, perm: &[usize], n: usize) {
             let mut visited = Vec::new();
+            // SAFETY: caller upholds the `apply_permutation` alignment contract.
             unsafe { self.apply_permutation_with_scratch(perm, n, &mut visited) };
         }
         unsafe fn apply_permutation_with_scratch(
@@ -2232,7 +2125,7 @@ mod tests {
             .unwrap();
         let payload = vec![ATOM_PACK_SIZE as f64 + 1.0]
             .into_iter()
-            .chain(std::iter::repeat(0.0).take(ATOM_PACK_SIZE + 1))
+            .chain(std::iter::repeat_n(0.0, ATOM_PACK_SIZE + 1))
             .collect::<Vec<_>>();
 
         assert_eq!(

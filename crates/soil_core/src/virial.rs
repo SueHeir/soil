@@ -5,17 +5,12 @@ use std::any::TypeId;
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 
-use crate::{RunState, ParticleSimScheduleSet};
+use crate::{ParticleSimScheduleSet, RunState};
 
-/// Symmetric virial stress tensor (upper triangle: xx, yy, zz, xy, xz, yz).
+/// Symmetric virial stress tensor (upper triangle: `xx, yy, zz, xy, xz, yz`).
 ///
-/// Accumulated by all force types (LJ, bond, contact) during the Force stage.
-/// Zeroed each step at PreForce by [`zero_virial_stress`].
-///
-/// Sign convention:
-/// - `dx, dy, dz` = `pos[j] - pos[i]`
-/// - `fx, fy, fz` = force on atom i from atom j
-/// - Pressure: `P = NkT/V - trace/(3V)` (repulsion → negative trace → positive P)
+/// Sign convention: `d = pos[j] - pos[i]`, `f` = force on `i` from `j`,
+/// pressure `P = NkT/V - trace/(3V)`.
 pub struct VirialStress {
     /// xx (normal, x) component of the stress tensor.
     pub xx: f64,
@@ -92,9 +87,7 @@ impl VirialStress {
     }
 }
 
-/// Plugin that registers [`VirialStress`] and the [`zero_virial_stress`] system.
-///
-/// Safe to add from multiple force plugins — only the first registration takes effect.
+/// Plugin that registers [`VirialStress`] and [`zero_virial_stress`].
 pub struct VirialStressPlugin;
 
 impl Plugin for VirialStressPlugin {
@@ -103,11 +96,7 @@ impl Plugin for VirialStressPlugin {
     }
 
     fn build(&self, app: &mut App) {
-        // Guard: only register once
-        if app
-            .get_mut_resource(TypeId::of::<VirialStress>())
-            .is_some()
-        {
+        if app.get_mut_resource(TypeId::of::<VirialStress>()).is_some() {
             return;
         }
         app.add_resource(VirialStress::default());
@@ -115,8 +104,7 @@ impl Plugin for VirialStressPlugin {
     }
 }
 
-/// Zero the virial tensor before force computation each step.
-/// Sets `active` based on the interval and current step.
+/// Zero the virial tensor at `PreForce` on active steps.
 pub fn zero_virial_stress(mut virial: ResMut<VirialStress>, run_state: Res<RunState>) {
     virial.active = match virial.interval {
         None => true,

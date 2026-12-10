@@ -1,11 +1,4 @@
-//! SOIL-specific wrapper around [`grass_io::InputPlugin`] — adds the
-//! ASCII banner and the `--schedule` CLI flag handling on top of the
-//! generic config-loading flow.
-//!
-//! Re-exports [`Config`], [`Input`], and [`load_toml`] from `grass_io`
-//! so that downstream SOIL code continues to write
-//! `soil_core::Config` etc. unchanged after the upstreaming of the
-//! input/run machinery.
+//! SOIL input wrapper around [`grass_io::InputPlugin`] adding the banner and `--schedule` flag.
 
 use std::env;
 
@@ -13,14 +6,9 @@ use grass_app::prelude::*;
 
 pub use grass_io::{load_toml, Config, Input};
 
-/// Plugin that adds the SOIL ASCII banner, then delegates to
-/// [`grass_io::InputPlugin`] for CLI parsing + TOML loading. Also
-/// honors the SOIL-specific `--schedule` flag (dumps the compiled
-/// schedule to a DOT file).
+/// Prints the SOIL banner, handles `--schedule`, and delegates CLI/TOML loading to [`grass_io::InputPlugin`].
 ///
-/// If a [`Config`] resource is already present (programmatic use),
-/// CLI parsing is skipped — this plugin no-ops, matching
-/// `grass_io::InputPlugin`'s seed-skip behavior.
+/// No-ops if a [`Config`] resource is already present.
 pub struct InputPlugin;
 
 impl Plugin for InputPlugin {

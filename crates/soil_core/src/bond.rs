@@ -1,8 +1,4 @@
 //! Per-atom bond topology storage and 1-2/1-3 pair exclusions.
-//!
-//! [`BondStore`] is registered as an [`AtomData`] extension by [`BondPlugin`].
-//! Each atom stores its bond list; both partners of a bond hold a record
-//! (A→B and B→A), enabling local exclusion checks without global lookups.
 
 use std::any::Any;
 
@@ -10,24 +6,19 @@ use grass_app::prelude::*;
 
 use crate::{apply_permutation_in_place, AtomData};
 
-// ── BondEntry & BondStore ────────────────────────────────────────────────────
-
-/// A single bond record: who the partner is, the bond type, and the equilibrium length.
+/// Single bond record for an atom's adjacency list.
 #[derive(Clone, Debug)]
 pub struct BondEntry {
     /// Global tag of the bonded partner atom.
     pub partner_tag: u32,
-    /// Bond type index (for future coefficient table lookups).
+    /// Bond type index.
     pub bond_type: u32,
     /// Reference (equilibrium) bond length.
     pub r0: f64,
 }
 
-/// Per-atom bond topology storage.
-///
-/// Each local (and ghost) atom has a `Vec<BondEntry>` listing all bonds it
-/// participates in. Both atoms in a bonded pair store the bond (A→B and B→A).
-#[derive(Clone)]
+/// Per-atom bond topology storage (symmetric: both bonded atoms store an entry).
+#[derive(Clone, Default)]
 pub struct BondStore {
     /// Per-atom bond lists, indexed by local atom index.
     pub bonds: Vec<Vec<BondEntry>>,
@@ -47,13 +38,7 @@ impl BondStore {
         self.bonds[i].iter().any(|b| b.partner_tag == partner_tag)
     }
 
-    /// 1-2 and 1-3 pair exclusion check.
-    ///
-    /// Returns true if the pair (i, j) should be excluded from contact/pair forces:
-    /// - **1-2**: atoms i and j are directly bonded
-    /// - **1-3**: atoms i and j share a common bonded neighbor
-    ///
-    /// `tags` is the global tag array so we can look up `tag[i]` and `tag[j]`.
+    /// Return `true` if atoms `i` and `j` are directly bonded (1-2) or share a bonded neighbor (1-3).
     pub fn are_excluded(&self, i: usize, j: usize, tags: &[u32]) -> bool {
         if i >= self.bonds.len() || j >= self.bonds.len() {
             return false;
@@ -113,6 +98,7 @@ impl AtomData for BondStore {
 
     unsafe fn apply_permutation(&mut self, perm: &[usize], n: usize) {
         let mut visited = Vec::new();
+        // SAFETY: caller upholds the `apply_permutation` alignment contract.
         unsafe { self.apply_permutation_with_scratch(perm, n, &mut visited) };
     }
 
@@ -222,6 +208,7 @@ mod tests {
         assert_eq!(buf.len(), 1 + 3 * 2); // count + 2 × (tag, type, r0)
 
         let mut store2 = BondStore::new();
+        // SAFETY: standalone `BondStore` unit test with no paired `Atom` store.
         let consumed = unsafe { store2.unpack(&buf) };
         assert_eq!(consumed, buf.len());
         assert_eq!(store2.bonds.len(), 1);
@@ -242,6 +229,7 @@ mod tests {
         assert_eq!(buf[0] as usize, 0);
 
         let mut store2 = BondStore::new();
+        // SAFETY: standalone `BondStore` unit test with no paired `Atom` store.
         let consumed = unsafe { store2.unpack(&buf) };
         assert_eq!(consumed, 1);
         assert_eq!(store2.bonds[0].len(), 0);
@@ -299,7 +287,7 @@ mod tests {
     fn swap_remove_works() {
         let mut store = make_store_with_bonds();
         assert_eq!(store.bonds.len(), 4);
-        // Remove atom 1 (tag 20) — last element (atom 3) takes its place
+        // SAFETY: standalone `BondStore` unit test with no paired `Atom` store.
         unsafe { store.swap_remove(1) };
         assert_eq!(store.bonds.len(), 3);
         // Index 1 should now be atom 3's data (empty bonds)
@@ -311,14 +299,15 @@ mod tests {
     #[test]
     fn truncate_grows_and_shrinks() {
         let mut store = BondStore::new();
+        // SAFETY: standalone `BondStore` unit test with no paired `Atom` store.
         unsafe { store.truncate(3) };
         assert_eq!(store.bonds.len(), 3);
-        // Add some data to first entry
         store.bonds[0].push(BondEntry {
             partner_tag: 5,
             bond_type: 0,
             r0: 2.0,
         });
+        // SAFETY: standalone `BondStore` unit test with no paired `Atom` store.
         unsafe { store.truncate(1) };
         assert_eq!(store.bonds.len(), 1);
         assert_eq!(store.bonds[0][0].partner_tag, 5);

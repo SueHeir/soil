@@ -1,55 +1,6 @@
-//! Hierarchical spatial decomposition (octree) and a near/far interaction
-//! partition, for building **long-range** particle methods on the soil substrate.
-//!
-//! soil already ships a short-range primitive (the binned [`Neighbor`](crate::Neighbor)
-//! list). Long-range methods — gravitational N-body, electrostatics (Ewald/PPPM),
-//! implicit MD, global constraints — instead need a *spatial hierarchy* and a way
-//! to split each particle's interactions into a **near** part (handled directly,
-//! pairwise) and a **far** part (approximated by an aggregate of a whole cluster).
-//! This module provides exactly that hierarchy and split, and nothing more.
-//!
-//! # What stays out (agnosticism contract)
-//!
-//! This is a *substrate* primitive: it is deliberately blind to the particle
-//! method. It knows only positions (`[f64; 3]`) and — for the optional monopole
-//! helper — caller-supplied non-negative *weights* (mass, charge magnitude,
-//! volume, SPH weight, …). It contains **no force law, no potential, no kernel**.
-//! A 1/r gravity/Coulomb kernel, an Ewald real/reciprocal split, a specific pair
-//! potential — all of those are physics and belong in a tier *above* soil. The
-//! litmus holds: an [`Octree`] + [`Octree::far_field_partition`] serves an MD,
-//! SPH, peridynamics, or gravity code identically, because none of that physics
-//! appears here.
-//!
-//! The proof that this primitive is sufficient to build a real far-field method
-//! lives — kernel and all — in `examples/tree_farfield_proof.rs`, which stacks a
-//! generic 1/r treecode on top and checks it against the direct O(n²) sum.
-//!
-//! # The two pieces
-//!
-//! - [`Octree::near_pairs`] — a cutoff neighbor query driven by the tree. With a
-//!   cutoff at least as large as the point-set diameter it returns the *complete*
-//!   brute-force O(n²) pair set; with a smaller cutoff it returns exactly the
-//!   pairs within it. This is the "near" half of a near/far split (near = within
-//!   cutoff, far = beyond), and it is verified pair-for-pair against brute force.
-//! - [`Octree::far_field_partition`] — for one target point, a Barnes–Hut-style
-//!   walk that partitions *every* source into either a `near` atom (returned by
-//!   index, to be summed directly) or a `far` tree node (returned by node id, to
-//!   be approximated by that node's aggregate). Together with the optional
-//!   [`Octree::monopoles`] helper this is all a treecode needs.
+//! Physics-agnostic octree and near/far spatial partition for long-range particle methods.
 
-/// A tree node's cubic cell and the atoms it contains.
-///
-/// The tree subdivides a root cube into octants; every node is therefore an
-/// axis-aligned cube of side `2 * half_width` centred at `center`. `radius` is
-/// the distance from the centre to a corner (`half_width * √3`) — a conservative
-/// bound on how far any contained atom can be from the centre, used by the
-/// multipole-acceptance test in [`Octree::far_field_partition`].
-///
-/// The atoms in a node occupy the contiguous slice
-/// `ordered_atoms()[start .. start + count]` (see [`Octree::node_atoms`]). Because
-/// children are laid out before their parent in construction order, an internal
-/// node's slice is the concatenation of its children's slices — so *any* node,
-/// internal or leaf, exposes its full atom membership as one slice.
+/// Cubic octree cell and its contiguous atom slice `ordered_atoms()[start..start + count]`.
 #[derive(Clone, Debug)]
 pub struct OctreeNode {
     /// Geometric centre of the cubic cell.
@@ -87,29 +38,18 @@ impl OctreeNode {
     }
 }
 
-/// A node's monopole aggregate: total weight and the weight-averaged centre.
-///
-/// Produced by [`Octree::monopoles`]. This is pure geometric aggregation
-/// (`Σ wᵢ` and `Σ wᵢ xᵢ / Σ wᵢ`) — the caller decides what the weight *means*
-/// (mass for gravity, |charge| for electrostatics, volume for SPH). Expanding a
-/// far cluster about its weighted centroid makes the monopole approximation exact
-/// to first order (the dipole moment vanishes there), so the leading error is the
-/// quadrupole term, `O((cell size / distance)²)`.
+/// Node monopole aggregate: total weight and weight-averaged centroid.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Monopole {
-    /// Sum of the caller's weights over the node's atoms.
+    /// Sum of caller-supplied weights over the node's atoms.
     pub total_weight: f64,
-    /// Weight-averaged position of the node's atoms (falls back to the node's
-    /// geometric centre if the total weight is zero).
+    /// Weight-averaged position (falls back to cell centre if total weight is zero).
     pub center: [f64; 3],
 }
 
-/// An octree over a set of points, plus the near/far interaction partition built
-/// on it. See the [module docs](self) for the agnosticism contract.
+/// Octree over 3D points with cutoff pair queries and Barnes–Hut near/far partitioning.
 ///
-/// Build with [`Octree::build`] (auto-sized root cube) or
-/// [`Octree::build_in_box`] (explicit root cube). The point coordinates are *not*
-/// retained — pass the same `positions` slice to the query methods.
+/// Point coordinates are not retained; pass the same `positions` slice to query methods.
 pub struct Octree {
     nodes: Vec<OctreeNode>,
     ordered: Vec<u32>,
@@ -119,23 +59,13 @@ pub struct Octree {
 }
 
 impl Octree {
-    /// Build an octree over `positions`, sizing the root cube to tightly enclose
-    /// them. `leaf_capacity` caps how many atoms a leaf holds before it splits;
-    /// `max_depth` caps the tree height (a guard against unsplittable coincident
-    /// points). See [`build_in_box`](Self::build_in_box) for the parameter
-    /// meanings; this just derives the enclosing cube first.
+    /// Build an octree over `positions` with an auto-sized enclosing root cube.
     pub fn build(positions: &[[f64; 3]], leaf_capacity: usize, max_depth: usize) -> Octree {
         let (center, half) = enclosing_cube(positions);
         Octree::build_in_box(positions, center, half, leaf_capacity, max_depth)
     }
 
-    /// Build an octree whose root cube is centred at `center` with half-side
-    /// `half_width`. All `positions` must lie inside that cube.
-    ///
-    /// `leaf_capacity` (clamped to ≥ 1) is the maximum atom count in a leaf before
-    /// it subdivides; `max_depth` (clamped to ≥ 1) bounds recursion so that a
-    /// cluster of (near-)coincident points can't recurse forever — such a cluster
-    /// simply lands in one over-capacity leaf at `max_depth`.
+    /// Build an octree with an explicit root cube (`center`, `half_width`). All `positions` must lie inside it.
     pub fn build_in_box(
         positions: &[[f64; 3]],
         center: [f64; 3],
@@ -279,16 +209,7 @@ impl Octree {
         &self.ordered[n.start as usize..(n.start + n.count) as usize]
     }
 
-    /// All unordered pairs `(i, j)` with `i < j` whose points are within `cutoff`
-    /// of each other, found via a dual-tree traversal (node pairs whose cubes are
-    /// more than `cutoff` apart are pruned wholesale).
-    ///
-    /// This is the tree-driven **near** set of a near/far split. With
-    /// `cutoff ≥ diameter` of the point set it is exactly the brute-force O(n²)
-    /// neighbor set; the complement (pairs beyond `cutoff`) is the far set.
-    ///
-    /// `positions` must be the slice the tree was built from. Returned pairs are
-    /// each emitted once; order is unspecified.
+    /// All unordered pairs `(i, j)` (`i < j`) within `cutoff` via dual-tree traversal.
     pub fn near_pairs(&self, positions: &[[f64; 3]], cutoff: f64) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         let cutoff_sq = cutoff * cutoff;
@@ -390,23 +311,8 @@ impl Octree {
         }
     }
 
-    /// Partition every source relative to one `target` point into a **near** part
-    /// (individual atom indices, to be summed directly) and a **far** part (tree
-    /// node ids, each to be approximated by that node's aggregate).
-    ///
-    /// This is a Barnes–Hut walk from the root using the multipole-acceptance
-    /// criterion `cell_size < theta · distance` (with `cell_size = 2 · half_width`
-    /// the cube side and `distance` from `target` to the cube centre). A node that
-    /// passes is emitted to `far`; a leaf that fails contributes its atoms to
-    /// `near`; an internal node that fails is opened. Smaller `theta` accepts
-    /// fewer/further nodes → more accurate, more work; `theta → 0` degenerates to
-    /// an all-near direct sum. For `theta < 1` an accepted node is provably
-    /// separated from `target` (distance `> cell_size`), so `target`'s own cell is
-    /// never approximated.
-    ///
-    /// `near` and `far` are cleared first. Every source atom is represented
-    /// exactly once across the two outputs (the target itself, if part of the set,
-    /// lands in `near`; the caller skips the self term).
+    /// Partition sources relative to `target` into `near` atom indices and `far` node ids
+    /// using the Barnes–Hut criterion `2 * half_width < theta * distance`.
     pub fn far_field_partition(
         &self,
         target: [f64; 3],
@@ -446,16 +352,7 @@ impl Octree {
         }
     }
 
-    /// Compute each node's [`Monopole`] (total weight + weight-averaged centre)
-    /// from caller-supplied per-atom `weights`, indexed to match `positions`.
-    ///
-    /// Returned vector is indexed by node id (same order as [`nodes`](Self::nodes)).
-    /// This is the aggregate a treecode multiplies into the far half of
-    /// [`far_field_partition`](Self::far_field_partition). Weights are treated as
-    /// opaque scalars; for a signed quantity (e.g. charge) pass magnitudes for
-    /// the acceptance geometry and carry the sign in the caller's kernel, or
-    /// expand about the geometric centre. Cost is O(#nodes) via a single
-    /// post-order sweep (children precede parents in node order).
+    /// Compute each node's [`Monopole`] (indexed by node id) from per-atom `weights`.
     pub fn monopoles(&self, positions: &[[f64; 3]], weights: &[f64]) -> Vec<Monopole> {
         // Accumulate Σw and Σw·x per node; leaves sum their atoms, internals sum
         // their children. Node ids increase from leaves to root, so one forward

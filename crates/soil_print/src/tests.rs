@@ -3,9 +3,11 @@ use crate::restart::{write_restart_inner, RestartData};
 use crate::thermo::{capitalize, default_columns, parse_thermo_column, print_thermo, setup_thermo};
 use grass_scheduler::Scheduler;
 use soil_core::{
-    CommResource, Neighbor, ParticleSimScheduleSet, ParticleStore, RunConfig, RunState,
+    apply_permutation_in_place, Accum, Atom, AtomData, AtomDataRegistry, CommResource, Domain,
+    Input, Neighbor, ParticleSimScheduleSet, ParticleStore, Real, RunConfig, RunState,
     ScheduleSetupSet, SingleProcessComm,
 };
+use std::any::Any;
 use std::fs::{self, File};
 
 #[test]
@@ -35,7 +37,7 @@ fn test_column_parsing() {
 #[test]
 fn test_user_value_set_and_read() {
     let mut thermo = Thermo::new();
-    assert!(thermo.values.get("pe").is_none());
+    assert!(!thermo.values.contains_key("pe"));
     thermo.set("pe", 42.0);
     assert_eq!(*thermo.values.get("pe").unwrap(), 42.0);
     thermo.set("pe", 99.0);
@@ -61,14 +63,12 @@ fn test_dump_registry_has_callbacks() {
 #[test]
 fn test_column_width_minimum() {
     let col = parse_thermo_column("ke");
-    // "Ke" is 2 chars, but minimum width is 12
     assert_eq!(col.width, 12);
 }
 
 #[test]
 fn test_column_width_long_header() {
     let col = parse_thermo_column("virial_xx/long_group_name");
-    // "Virial_xx/long_group_name" is 25 chars > 12
     assert!(col.width >= 12);
     assert_eq!(col.width, col.header.len());
 }
@@ -92,30 +92,30 @@ fn thermo_systems_do_not_require_group_registry_without_group_columns() {
     scheduler.organize_systems();
 }
 
-// ── Substrate restart + migration round-trip determinism ──────────────────
-//
-// Trust in DEM results rests on trust in the substrate: a restart written to
-// disk and re-read, and an atom migrated across a subdomain boundary, must
-// reconstruct the substrate state *bit-for-bit*. These tests exercise both
-// persistence paths at the soil tier and stay strictly method-agnostic — they
-// register a *generic* `AtomData` column (a scalar + a vec3 with no physical
-// meaning), never a force law or contact model, so the guarantee they pin
-// down is the substrate's, not any particular particle method's.
-//
-// They complement `dirt-restart-determinism-bench`, which validates
-// end-to-end run continuity at the DEM tier; here we validate the underlying
-// (de)serialization primitives in isolation.
+#[test]
+fn thermo_interval_zero_skips_step_zero() {
+    let mut scheduler = Scheduler::default();
+    scheduler.add_resource(CommResource(Box::new(SingleProcessComm::new())));
+    scheduler.add_resource(RunState::new());
+    let mut thermo = Thermo::new();
+    thermo.interval = 0;
+    thermo.last_printed_step = 7;
+    scheduler.add_resource(thermo);
+    scheduler.add_resource(Atom::new());
+    scheduler.add_resource(Neighbor::new());
+    scheduler.add_update_system(print_thermo, ParticleSimScheduleSet::PostFinalIntegration);
+    scheduler.organize_systems();
+    scheduler.run();
 
-use soil_core::{
-    apply_permutation_in_place, Accum, Atom, AtomData, AtomDataRegistry, Domain, Input, Real,
-};
-use std::any::Any;
+    assert_eq!(
+        scheduler
+            .get_resource_ref::<Thermo>()
+            .unwrap()
+            .last_printed_step,
+        7
+    );
+}
 
-/// A generic, method-agnostic per-atom extension used only to prove the
-/// substrate carries *registered* columns losslessly. It has no physical
-/// meaning: a scalar and a vec3, the two shapes any particle method (DEM, MD,
-/// SPH, Peridynamics, …) might register. Hand-implemented (like the `Charge`
-/// example in `atom.rs`) so the test pulls in no derive machinery.
 #[derive(Default, Clone, PartialEq, Debug)]
 struct GenericColumn {
     scalar: Vec<f64>,
@@ -158,6 +158,8 @@ impl AtomData for GenericColumn {
     }
     unsafe fn apply_permutation(&mut self, perm: &[usize], n: usize) {
         let mut visited = Vec::new();
+        // SAFETY: Caller upholds `apply_permutation`'s contract that `perm[0..n]`
+        // is a valid permutation applied uniformly across the core store and all extensions.
         unsafe { self.apply_permutation_with_scratch(perm, n, &mut visited) };
     }
     unsafe fn apply_permutation_with_scratch(
@@ -171,10 +173,6 @@ impl AtomData for GenericColumn {
     }
 }
 
-/// Per-atom fixture values with deliberately awkward bit patterns (negatives,
-/// irrationals, subnormal-ish, non-power-of-two fractions) so a bit-identity
-/// assertion is meaningful rather than trivially satisfied by round numbers.
-/// `(tag, atom_type, pos, vel, force, mass, cutoff, image, col_scalar, col_vec)`
 #[allow(clippy::type_complexity)]
 fn fixture_atoms() -> (
     Vec<(
@@ -194,10 +192,10 @@ fn fixture_atoms() -> (
         (
             7,
             2,
-            [1.0 / 3.0, -2.7182818284590452, 6.0],
-            [-0.577350269, 1.4142135623730951, -9.8],
-            [123.456789, -0.0009765625, 3.14159265358979],
-            1.6180339887498949,
+            [1.0 / 3.0, -std::f64::consts::E, 6.0],
+            [-0.577350269, std::f64::consts::SQRT_2, -9.8],
+            [123.456789, -0.0009765625, std::f64::consts::PI],
+            1.618_033_988_749_895,
             0.05,
             [-3, 4, -1],
             0.333333333333,
@@ -230,7 +228,6 @@ fn fixture_atoms() -> (
     ],)
 }
 
-/// Register a `GenericColumn` on a fresh registry.
 fn registry_with_column() -> AtomDataRegistry {
     let mut reg = AtomDataRegistry::new();
     reg.register_for_atoms(GenericColumn::default(), &Atom::new())
@@ -238,23 +235,17 @@ fn registry_with_column() -> AtomDataRegistry {
     reg
 }
 
-/// Build a source `Atom` + registry populated from the fixture. Uses `Real`/
-/// `Accum` casts exactly as the substrate stores them, so later bit-identity
-/// comparisons are against the substrate's true stored representation
-/// (relevant when the build precision is f32 — the f64 wire format still
-/// round-trips a stored f32 losslessly).
-// `as Real`/`as Accum` are no-op casts under precision-double but genuinely
-// narrow f64 -> f32 under precision-single/mixed; mirrors production `from_atoms`.
 #[allow(clippy::unnecessary_cast)]
 fn build_source() -> (Atom, AtomDataRegistry) {
     let (rows,) = fixture_atoms();
     let mut atoms = Atom::new();
     let reg = registry_with_column();
     for (tag, atype, pos, vel, force, mass, cutoff, image, cs, cv) in &rows {
-        let mut store = ParticleStore::new(&mut atoms, &reg);
-        store.push_default_local(rows.len() as u64).unwrap();
-        let i = store.atoms().len() - 1;
-        drop(store);
+        let i = {
+            let mut store = ParticleStore::new(&mut atoms, &reg);
+            store.push_default_local(rows.len() as u64).unwrap();
+            store.atoms().len() - 1
+        };
         atoms.tag[i] = *tag;
         atoms.atom_type[i] = *atype;
         atoms.pos[i] = [pos[0] as Real, pos[1] as Real, pos[2] as Real];
@@ -268,22 +259,18 @@ fn build_source() -> (Atom, AtomDataRegistry) {
         col.scalar[i] = *cs;
         col.vector[i] = *cv;
     }
-    atoms.dt = 1.0 / 4096.0; // exactly representable, non-trivial
+    atoms.dt = 1.0 / 4096.0;
     (atoms, reg)
 }
 
-/// Bit-identical comparison for a stored `Real` scalar.
 fn real_bits_eq(a: Real, b: Real) -> bool {
     a.to_bits() == b.to_bits()
 }
+
 fn accum_bits_eq(a: Accum, b: Accum) -> bool {
     a.to_bits() == b.to_bits()
 }
 
-/// Assert every substrate field that `restart` persists round-trips bit-for-bit.
-/// (Restart intentionally does not carry `image`/`origin_index`/`is_ghost`; the
-/// migration test below covers `image`. We assert only what each mechanism
-/// actually serializes, so the test stays honest.)
 fn assert_restart_fields_bit_identical(
     src: &Atom,
     src_reg: &AtomDataRegistry,
@@ -331,64 +318,21 @@ fn assert_restart_fields_bit_identical(
     }
 }
 
-/// Restore an `Atom` + registry from a `RestartData`, mirroring `read_restart`.
-/// The destination registry's store is pre-sized to `nlocal` with sentinel
-/// (`NaN`) records to reproduce the post-setup state in which restarts are
-/// read — this pins the invariant fixed in soil PR #2 (push-based unpack must
-/// start from an empty store, else restored columns land at the wrong indices).
-#[allow(clippy::unnecessary_cast)] // precision-conditional casts; see build_source
 fn restore_from_restart(data: &RestartData) -> (Atom, AtomDataRegistry) {
-    let rows = soil_core::LocalAtomRows {
-            tag: data.tag.clone(),
-            atom_type: data.atom_type.clone(),
-            pos: data
-                .pos_x
-                .iter()
-                .zip(&data.pos_y)
-                .zip(&data.pos_z)
-                .map(|((&x, &y), &z)| [x as Real, y as Real, z as Real])
-                .collect(),
-            vel: data
-                .vel_x
-                .iter()
-                .zip(&data.vel_y)
-                .zip(&data.vel_z)
-                .map(|((&x, &y), &z)| [x as Real, y as Real, z as Real])
-                .collect(),
-            force: data
-                .force_x
-                .iter()
-                .zip(&data.force_y)
-                .zip(&data.force_z)
-                .map(|((&x, &y), &z)| [x as Accum, y as Accum, z as Accum])
-                .collect(),
-            mass: data.mass.iter().map(|&mass| mass as Real).collect(),
-            cutoff_radius: data
-                .cutoff_radius
-                .iter()
-                .map(|&radius| radius as Real)
-                .collect(),
-    };
-
+    let rows = data.to_local_atom_rows();
     let mut atoms = Atom::new();
     let reg = registry_with_column();
-    // Register against the current (empty) core, then use the same atomic
-    // replacement boundary as production restart loading. No extension-only
-    // restart decoder is exposed to this test or downstream users.
     ParticleStore::new(&mut atoms, &reg)
         .replace_from_restart_rows(data.natoms, data.dt, rows, &data.atom_data_buffers)
         .expect("test restart rows are aligned");
     (atoms, reg)
 }
 
-/// Write a restart to a real file, read it back, and assert bit-identity.
 fn restart_file_roundtrip_case(format: &str) {
     let (src, src_reg) = build_source();
     let step = 128usize;
     let rank = 0i32;
 
-    // Unique per invocation: tests run in parallel and each cleans up its own
-    // dir, so a shared name would race (one test deletes another's file).
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let uniq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let base_dir = std::env::temp_dir()
@@ -412,7 +356,6 @@ fn restart_file_roundtrip_case(format: &str) {
     let data = RestartData::from_atoms(&src, &src_reg, step);
     write_restart_inner(&data, &base_dir, step, rank, &cfg).expect("restart write");
 
-    // Re-read exactly as `read_restart` selects and parses the file.
     let ext = if format == "json" { "json" } else { "bin" };
     let filename = format!("{}/restart_{}_rank{}.{}", base_dir, step, rank, ext);
     let file = File::open(&filename).expect("reopen restart");
@@ -439,10 +382,6 @@ fn substrate_restart_roundtrip_json_bit_identical() {
     restart_file_roundtrip_case("json");
 }
 
-/// Exercise the setup system itself, rather than rebuilding its replacement
-/// atom in this test module.  In particular, periodic image counters are not
-/// persisted by the restart wire format, but `read_restart` must still provide
-/// zero-filled image rows to `ParticleStore::replace_from_restart`.
 #[test]
 fn production_read_restart_constructs_complete_zero_image_rows() {
     let (src, src_reg) = build_source();
@@ -467,8 +406,6 @@ fn production_read_restart_constructs_complete_zero_image_rows() {
     write_restart_inner(&data, restart_dir.to_str().unwrap(), step, 0, &config)
         .expect("restart write");
 
-    // Run the actual production setup system.  A plain Scheduler is enough to
-    // supply its real Res/ResMut parameters without duplicating read_restart.
     let mut scheduler = Scheduler::default();
     scheduler.add_resource(config);
     scheduler.add_resource(CommResource(Box::new(SingleProcessComm::new())));
@@ -501,20 +438,9 @@ fn production_read_restart_constructs_complete_zero_image_rows() {
     let _ = fs::remove_dir_all(&output_dir);
 }
 
-/// Force an atom migration across a subdomain boundary and assert the base
-/// `Atom` fields + the registered column reconstruct bit-for-bit on the
-/// destination rank. This exercises the exact wire the `exchange` system uses
-/// for a forward migrant: `pack_exchange` + `registry.pack_all` on the source,
-/// then `unpack_atom` + `registry.unpack_all` on the destination (the body of
-/// `comm::unpack_exchanged`). MPI transport is a byte-for-byte copy, so a
-/// single-process test reproduces the migrated state faithfully.
 #[test]
-#[allow(clippy::unnecessary_cast)] // precision-conditional casts; see build_source
+#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
 fn substrate_migration_across_domain_boundary_bit_identical() {
-    // Two subdomains split at x = 5 in a box [0,10)^3: source owns [0,5),
-    // destination owns [5,10). The migrant sits at x = 7, in the destination
-    // subdomain and past the source's high face — exactly the condition under
-    // which `exchange` ships it to the +x neighbour.
     let mut domain = Domain::new();
     domain.boundaries_low = [0.0; 3];
     domain.boundaries_high = [10.0; 3];
@@ -524,22 +450,17 @@ fn substrate_migration_across_domain_boundary_bit_identical() {
 
     let (mut src, src_reg) = build_source();
 
-    // Pick the migrant (tag 42, at x = 7) and confirm it has genuinely crossed
-    // the source subdomain's high face — i.e. this is a real boundary crossing,
-    // not an arbitrary pack/unpack.
     let migrant = src
         .tag
         .iter()
         .position(|&t| t == 42)
         .expect("migrant present");
     assert!(
-        src.pos[migrant][0] as f64 >= domain.sub_domain_high[0]
-            && (src.pos[migrant][0] as f64) < domain.boundaries_high[0],
+        f64::from(src.pos[migrant][0]) >= domain.sub_domain_high[0]
+            && f64::from(src.pos[migrant][0]) < domain.boundaries_high[0],
         "migrant must lie in the destination subdomain, across the boundary",
     );
 
-    // Snapshot the migrant's stored (Real/Accum) representation before it is
-    // removed from the source, so we compare against the substrate's own bits.
     let exp_tag = src.tag[migrant];
     let exp_type = src.atom_type[migrant];
     let exp_pos = src.pos[migrant];
@@ -553,7 +474,6 @@ fn substrate_migration_across_domain_boundary_bit_identical() {
         (c.scalar[migrant], c.vector[migrant])
     };
 
-    // ── Source rank: pack the migrant onto the exchange wire, then evict it ──
     let mut buf: Vec<f64> = Vec::new();
     ParticleStore::new(&mut src, &src_reg)
         .pack_migrant(migrant, &mut buf)
@@ -561,7 +481,6 @@ fn substrate_migration_across_domain_boundary_bit_identical() {
     ParticleStore::new(&mut src, &src_reg)
         .swap_remove(migrant)
         .unwrap();
-    // Source no longer owns it.
     assert!(
         !src.tag.contains(&exp_tag),
         "migrant still on source after eviction"
@@ -571,28 +490,25 @@ fn substrate_migration_across_domain_boundary_bit_identical() {
         src.nlocal() as usize
     );
 
-    // ── Destination rank: unpack the migrant (mirrors comm::unpack_exchanged) ─
-    let (mut dst, dst_reg) = build_source(); // pre-existing atoms on the dest rank
+    let (mut dst, dst_reg) = build_source();
     let dst_before = dst.nlocal() as usize;
     ParticleStore::new(&mut dst, &dst_reg)
         .append_migrant(&buf)
         .unwrap();
 
-    let j = dst.len() - 1; // migrated atom is appended last
+    let j = dst.len() - 1;
     assert!(
         !dst.is_ghost[j],
         "migrated atom must be a real local atom, not a ghost"
     );
 
-    // Base Atom fields — migration carries these (incl. image, unlike restart).
     assert_eq!(dst.tag[j], exp_tag, "tag");
     assert_eq!(dst.atom_type[j], exp_type, "atom_type");
     assert_eq!(dst.image[j], exp_image, "image flags");
     assert!(real_bits_eq(dst.mass[j], exp_mass), "mass");
     assert!(real_bits_eq(dst.cutoff_radius[j], exp_cut), "cutoff_radius");
-    // inv_mass is recomputed from mass on unpack; verify it is consistent.
     assert!(
-        real_bits_eq(dst.inv_mass[j], (1.0 / exp_mass as f64) as Real),
+        real_bits_eq(dst.inv_mass[j], (1.0 / f64::from(exp_mass)) as Real),
         "inv_mass"
     );
     for d in 0..3 {
@@ -601,8 +517,6 @@ fn substrate_migration_across_domain_boundary_bit_identical() {
         assert!(accum_bits_eq(dst.force[j][d], exp_force[d]), "force[{d}]");
     }
 
-    // Registered column — bit-identical, and correctly index-aligned with the
-    // atom it belongs to (appended after the dest rank's pre-existing atoms).
     let dc = dst_reg.get::<GenericColumn>().unwrap();
     assert_eq!(
         dc.scalar.len(),
@@ -619,22 +533,17 @@ fn substrate_migration_across_domain_boundary_bit_identical() {
         exp_cs.to_bits(),
         "column scalar bit-identity"
     );
-    for d in 0..3 {
+    for (d, &exp) in exp_cv.iter().enumerate() {
         assert_eq!(
             dc.vector[j][d].to_bits(),
-            exp_cv[d].to_bits(),
+            exp.to_bits(),
             "column vector[{d}] bit-identity"
         );
     }
 }
 
-/// End-to-end: the acceptance scenario in one test — register a column, write
-/// and re-read a restart, then force a migration across a domain boundary,
-/// asserting the substrate round-trips bit-identically through *both* paths.
 #[test]
 fn substrate_restart_and_migration_roundtrip() {
-    // Restart path (bincode, the production default).
     restart_file_roundtrip_case("bincode");
-    // Migration path.
     substrate_migration_across_domain_boundary_bit_identical();
 }

@@ -9,11 +9,7 @@ use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 use soil_core::{Config, ParticleSimScheduleSet, ScheduleSetupSet, UPDATE_CYCLE};
 
-/// Main output plugin — registers thermo, dump, restart, and VTP systems.
-///
-/// Add this plugin to the app to enable all output subsystems. Each subsystem
-/// is independently configured via its TOML section and only produces output
-/// when its interval is non-zero.
+/// Output plugin registering thermo, dump, restart, and VTP systems.
 pub struct PrintPlugin;
 
 impl Plugin for PrintPlugin {
@@ -37,16 +33,12 @@ impl Plugin for PrintPlugin {
 }
 
 fn install_print(app: &mut App) {
-    // Built-in dump formats, registered through the same public extension
-    // point (`register_format`) any plugin uses — core just ships three.
     let dump_reg = DumpRegistry::new();
     dump_reg.register_format("text", write_dump_text);
     dump_reg.register_format("binary", write_dump_binary);
     dump_reg.register_format("lammps", write_dump_lammps);
     app.add_resource(dump_reg);
 
-    // File corruption is ordinary user input, so it must reach `try_start`
-    // as AppError before any legacy scheduler setup or update can run.
     app.add_fallible_setup_system(
         "validate restart input",
         |app: &mut App| {
@@ -117,5 +109,3 @@ mod fallible_tests {
         );
     }
 }
-
-// ── Helper: restart directory ───────────────────────────────────────────────

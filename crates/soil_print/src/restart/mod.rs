@@ -2,45 +2,28 @@ use std::{fs, fs::File};
 
 use grass_scheduler::prelude::*;
 use serde::Deserialize;
-use soil_core::{
-    Accum, Atom, AtomDataRegistry, CommResource, Input, LocalAtomRows, ParticleStore, Real,
-    RunConfig, RunState,
-};
+use soil_core::{Atom, AtomDataRegistry, CommResource, Input, ParticleStore, RunConfig, RunState};
 
 use crate::{dump::dump_atoms_inner, DumpConfig, DumpRegistry};
 
 pub(crate) mod serialization;
 pub(crate) use serialization::{write_restart_inner, RestartData};
 
-// ── Restart config ──────────────────────────────────────────────────────────
-
-/// Default restart format: bincode.
 fn default_restart_format() -> String {
     "bincode".to_string()
 }
 
-/// TOML `[restart]` — restart (checkpoint) file write/read settings.
-///
-/// # TOML Fields
-///
-/// | Field      | Type    | Default      | Description                                  |
-/// |------------|---------|--------------|----------------------------------------------|
-/// | `interval` | `usize` | `0`         | Write restart every N steps (0 = disabled)   |
-/// | `format`   | `String`| `"bincode"` | `"bincode"` (compact) or `"json"` (readable) |
-/// | `read`     | `bool`  | `false`     | Read latest restart file at startup          |
-///
-/// When `read = true`, the system scans the restart directory for the highest-numbered
-/// restart file matching this rank and format, then restores atom state from it.
+/// TOML `[restart]` configuration for checkpoint files.
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct RestartConfig {
-    /// Write restart every N steps (0 = disabled).
+    /// Write restart every N steps (`0` disables output).
     #[serde(default)]
     pub interval: usize,
-    /// File format: `"bincode"` (compact binary) or `"json"` (human-readable).
+    /// Checkpoint format (`"bincode"` or `"json"`).
     #[serde(default = "default_restart_format")]
     pub format: String,
-    /// Whether to read the latest restart file at startup.
+    /// Load the latest restart file at startup.
     #[serde(default)]
     pub read: bool,
 }
@@ -62,26 +45,17 @@ fn restart_base_dir(input: &Input) -> String {
     }
 }
 
-/// Verify that an enabled restart input is readable and decodes before setup
-/// begins.  This deliberately performs no mutation: `read_restart` remains the
-/// sole owner of restoring atom state after the fallible application boundary
-/// has accepted the input.
-pub fn preflight_restart_input(
-    restart_config: &RestartConfig,
-    comm: &dyn soil_core::CommBackend,
-    input: &Input,
-) -> Result<(), String> {
-    if !restart_config.read {
-        return Ok(());
-    }
-    let base_dir = restart_base_dir(input);
-    let ext = if restart_config.format == "json" {
+fn restart_ext(format: &str) -> &'static str {
+    if format == "json" {
         "json"
     } else {
         "bin"
-    };
-    let suffix = format!("_rank{}.{}", comm.rank(), ext);
-    let latest = fs::read_dir(&base_dir)
+    }
+}
+
+fn find_latest_restart_step(base_dir: &str, rank: i32, ext: &str) -> Option<usize> {
+    let suffix = format!("_rank{rank}.{ext}");
+    fs::read_dir(base_dir)
         .ok()
         .into_iter()
         .flatten()
@@ -92,11 +66,24 @@ pub fn preflight_restart_input(
                 .and_then(|tail| tail.strip_suffix(&suffix))
                 .and_then(|step| step.parse::<usize>().ok())
         })
-        .max();
-    let Some(step) = latest else {
-        return Ok(()); // preserve the historical "no checkpoint yet" behavior
+        .max()
+}
+
+/// Validate that the latest restart checkpoint for this rank is readable and decodes.
+pub fn preflight_restart_input(
+    restart_config: &RestartConfig,
+    comm: &dyn soil_core::CommBackend,
+    input: &Input,
+) -> Result<(), String> {
+    if !restart_config.read {
+        return Ok(());
+    }
+    let base_dir = restart_base_dir(input);
+    let ext = restart_ext(&restart_config.format);
+    let Some(step) = find_latest_restart_step(&base_dir, comm.rank(), ext) else {
+        return Ok(());
     };
-    let filename = format!("{base_dir}/restart_{step}_rank{}.{}", comm.rank(), ext);
+    let filename = format!("{base_dir}/restart_{step}_rank{}.{ext}", comm.rank());
     let file = File::open(&filename)
         .map_err(|error| format!("failed to open restart file '{filename}': {error}"))?;
     if ext == "json" {
@@ -110,12 +97,7 @@ pub fn preflight_restart_input(
     Ok(())
 }
 
-// ── Restart write ───────────────────────────────────────────────────────────
-
-/// Write restart (checkpoint) files at the configured interval.
-///
-/// Each MPI rank writes its own restart file containing only its local atoms.
-/// The file format is determined by `[restart] format` (bincode or JSON).
+/// Write per-rank restart checkpoints at the configured interval.
 #[allow(clippy::too_many_arguments)]
 pub fn write_restart(
     atoms: Res<Atom>,
@@ -132,7 +114,7 @@ pub fn write_restart(
         .overrides
         .get("restart_interval")
         .and_then(|v| v.as_integer())
-        .map(|i| i as usize)
+        .and_then(|i| usize::try_from(i).ok())
         .unwrap_or(restart_config.interval);
     if interval == 0 {
         return;
@@ -144,8 +126,6 @@ pub fn write_restart(
 
     let rank = comm.rank();
     let base_dir = restart_base_dir(&input);
-    fs::create_dir_all(&base_dir).ok();
-
     let data = RestartData::from_atoms(&atoms, &registry, step);
 
     if let Err(e) = write_restart_inner(&data, &base_dir, step, rank, &restart_config) {
@@ -153,13 +133,7 @@ pub fn write_restart(
     }
 }
 
-// ── Stage-end save ──────────────────────────────────────────────────────────
-
-/// Write dump + restart files when a stage with `save_at_end = true` finishes.
-///
-/// Runs before `update_cycle` so the stage index is still valid. This ensures
-/// that the final state of each stage is captured even if the regular dump/restart
-/// intervals don't align with the stage boundary.
+/// Write dump and restart files when a stage with `save_at_end = true` finishes.
 #[allow(clippy::too_many_arguments)]
 pub fn check_stage_end_save(
     atoms: Res<Atom>,
@@ -183,14 +157,11 @@ pub fn check_stage_end_save(
     }
 
     let remaining = run_state.cycle_remaining[index];
-    // Don't save for skipped stages (remaining == 0)
     if remaining == 0 {
         return;
     }
 
-    // check_stage_end_save runs before UPDATE_CYCLE, so the cycle counter
-    // hasn't been incremented for the current step yet.  After update_cycle runs,
-    // count will be count+1, which equals remaining on the final step.
+    // Runs before UPDATE_CYCLE, so cycle_count has not incremented for this step yet.
     let count = run_state.cycle_count[index];
     let is_last_step = count + 1 == remaining;
     let is_advancing = scheduler_manager.advance_requested;
@@ -210,7 +181,6 @@ pub fn check_stage_end_save(
         );
     }
 
-    // Write dump
     if let Err(e) = dump_atoms_inner(
         &atoms,
         &registry,
@@ -226,10 +196,7 @@ pub fn check_stage_end_save(
         );
     }
 
-    // Write restart
     let base_dir = restart_base_dir(&input);
-    fs::create_dir_all(&base_dir).ok();
-
     let data = RestartData::from_atoms(&atoms, &registry, step);
 
     if let Err(e) = write_restart_inner(&data, &base_dir, step, rank, &restart_config) {
@@ -240,16 +207,7 @@ pub fn check_stage_end_save(
     }
 }
 
-// ── Restart read ────────────────────────────────────────────────────────────
-
-/// Read the latest restart file at startup and restore atom state.
-///
-/// Scans the restart directory for files matching the current rank and format,
-/// selects the one with the highest step number, and deserializes it to restore
-/// all atom data (positions, velocities, forces, mass, radius, and any `AtomData`
-/// extensions stored in `atom_data_buffers`).
-///
-/// Only runs when `[restart] read = true` and only on the first stage.
+/// Load the latest restart file for this rank at startup and restore atom state.
 pub fn read_restart(
     restart_config: Res<RestartConfig>,
     comm: Res<CommResource>,
@@ -264,39 +222,13 @@ pub fn read_restart(
 
     let rank = comm.rank();
     let base_dir = restart_base_dir(&input);
+    let ext = restart_ext(&restart_config.format);
 
-    // Find the latest restart file for this rank
-    let ext = match restart_config.format.as_str() {
-        "json" => "json",
-        _ => "bin",
-    };
-
-    let prefix = "restart_";
-    let suffix = format!("_rank{}.{}", rank, ext);
-
-    let mut latest_step: Option<usize> = None;
-    if let Ok(entries) = fs::read_dir(&base_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(prefix) && name.ends_with(&suffix) {
-                let mid = &name[prefix.len()..name.len() - suffix.len()];
-                if let Ok(step) = mid.parse::<usize>() {
-                    if latest_step.map_or(true, |prev| step > prev) {
-                        latest_step = Some(step);
-                    }
-                }
-            }
+    let Some(step) = find_latest_restart_step(&base_dir, rank, ext) else {
+        if rank == 0 {
+            println!("Restart: no restart files found in {}", base_dir);
         }
-    }
-
-    let step = match latest_step {
-        Some(s) => s,
-        None => {
-            if rank == 0 {
-                println!("Restart: no restart files found in {}", base_dir);
-            }
-            return;
-        }
+        return;
     };
 
     let filename = format!("{}/restart_{}_rank{}.{}", base_dir, step, rank, ext);
@@ -317,53 +249,17 @@ pub fn read_restart(
     };
 
     let n = data.tag.len();
+    let natoms = data.natoms;
+    let dt = data.dt;
+    let total_cycle = data.total_cycle;
+    let rows = data.to_local_atom_rows();
 
-    // Decode into an off-store row bundle.  Atom validates every core column
-    // before this can become a live replacement; ParticleStore then couples it
-    // atomically to every registered extension buffer.
     ParticleStore::new(&mut atoms, &registry)
-        .replace_from_restart_rows(
-        data.natoms,
-        data.dt,
-        LocalAtomRows {
-            tag: data.tag,
-            atom_type: data.atom_type,
-            pos: data
-                .pos_x
-                .iter()
-                .zip(data.pos_y.iter())
-                .zip(data.pos_z.iter())
-                .map(|((&x, &y), &z)| [x as Real, y as Real, z as Real])
-                .collect(),
-            vel: data
-                .vel_x
-                .iter()
-                .zip(data.vel_y.iter())
-                .zip(data.vel_z.iter())
-                .map(|((&x, &y), &z)| [x as Real, y as Real, z as Real])
-                .collect(),
-            force: data
-                .force_x
-                .iter()
-                .zip(data.force_y.iter())
-                .zip(data.force_z.iter())
-                .map(|((&x, &y), &z)| [x as Accum, y as Accum, z as Accum])
-                .collect(),
-            mass: data.mass.iter().map(|&mass| mass as Real).collect(),
-            cutoff_radius: data
-                .cutoff_radius
-                .iter()
-                .map(|&radius| radius as Real)
-                .collect(),
-        },
-        &data.atom_data_buffers,
-    )
+        .replace_from_restart_rows(natoms, dt, rows, &data.atom_data_buffers)
         .unwrap_or_else(|error| panic!("restart particle-store import failed: {error}"));
 
-    run_state.total_cycle = data.total_cycle;
+    run_state.total_cycle = total_cycle;
     if rank == 0 {
-        println!("Restart: loaded {} atoms from step {}", n, data.total_cycle);
+        println!("Restart: loaded {} atoms from step {}", n, total_cycle);
     }
 }
-
-// ── Tests ───────────────────────────────────────────────────────────────────

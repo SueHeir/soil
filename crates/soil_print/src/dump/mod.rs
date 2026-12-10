@@ -13,38 +13,20 @@ fn default_dump_format() -> String {
     "text".to_string()
 }
 
-/// TOML `[dump]` — per-atom dump file output settings.
-///
-/// # TOML Fields
-///
-/// | Field      | Type    | Default  | Description                                      |
-/// |------------|---------|----------|--------------------------------------------------|
-/// | `interval` | `usize` | `0`      | Write dump every N steps (0 = disabled)          |
-/// | `format`   | `String`| `"text"` | `"text"` / `"binary"` / `"lammps"` / plugin name |
-/// | `per_rank` | `bool`  | `false`  | One file per MPI rank vs. one gathered file      |
-/// | `ghost`    | `bool`  | `false`  | Include ghost (halo) atoms                       |
-///
-/// # Output Files
-///
-/// With `per_rank = false` (default) ranks gather to rank 0, which writes a
-/// single `dump/dump_{step}.{ext}`. With `per_rank = true` each rank writes its
-/// own `dump/dump_{step}_rank{rank}.{ext}` (no gather).
+/// TOML `[dump]` configuration for per-atom dump output.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct DumpConfig {
-    /// Write dump every N steps (0 = disabled).
+    /// Write dump every N steps (`0` disables output).
     #[serde(default)]
     pub interval: usize,
-    /// Output format: `"text"` (CSV), `"binary"` (little-endian), `"lammps"`
-    /// (`.lammpstrj`, OVITO-native), or any format a plugin registered via
-    /// [`DumpRegistry::register_format`].
+    /// Output format name (`"text"`, `"binary"`, `"lammps"`, or a registered format).
     #[serde(default = "default_dump_format")]
     pub format: String,
-    /// `false` (default): MPI-gather all ranks' atoms to rank 0 and write one
-    /// file per step. `true`: each rank writes its own `_rank{rank}` file.
+    /// Write one file per MPI rank instead of gathering to rank 0.
     #[serde(default)]
     pub per_rank: bool,
-    /// Include ghost (halo) atoms, flagged with an `IsGhost` column.
+    /// Include ghost atoms, flagged with an `IsGhost` column.
     #[serde(default)]
     pub ghost: bool,
 }
@@ -60,16 +42,7 @@ impl Default for DumpConfig {
     }
 }
 
-// ── Dump output ─────────────────────────────────────────────────────────────
-
-/// Write per-atom dump files (CSV or binary) at the configured interval.
-///
-/// Each MPI rank writes its own file containing only local atoms. The dump
-/// includes core fields (tag, type, position, velocity, force, radius) plus
-/// any columns registered via [`DumpRegistry`].
-/// Copy the global box bounds + periodicity from [`Domain`] into the
-/// [`DumpRegistry`] so format writers can emit a box header (e.g. LAMMPS
-/// `BOX BOUNDS`) without `Domain` being threaded through every dump call site.
+/// Sync global box bounds and periodicity from [`Domain`] into [`DumpRegistry`].
 pub fn sync_dump_box(domain: Res<Domain>, dump_registry: Res<DumpRegistry>) {
     dump_registry.set_box(BoxInfo {
         low: domain.boundaries_low,
@@ -82,9 +55,7 @@ pub fn sync_dump_box(domain: Res<Domain>, dump_registry: Res<DumpRegistry>) {
     });
 }
 
-/// Output system: build a [`DumpFrame`] from the current atom state (optionally
-/// MPI-gathering to rank 0) and write it via the registered format writers when
-/// the configured dump interval fires.
+/// Write per-atom dump files at the configured interval.
 #[allow(clippy::too_many_arguments)]
 pub fn dump_atoms(
     atoms: Res<Atom>,
@@ -102,7 +73,7 @@ pub fn dump_atoms(
         .overrides
         .get("dump_interval")
         .and_then(|v| v.as_integer())
-        .map(|i| i as usize)
+        .and_then(|i| usize::try_from(i).ok())
         .unwrap_or(dump_config.interval);
     if interval == 0 {
         return;
@@ -125,13 +96,7 @@ pub fn dump_atoms(
     }
 }
 
-/// Inner dump write logic, shared between periodic dumps and stage-end saves.
-///
-/// Builds a [`DumpFrame`] from local atoms (plus ghosts if `ghost = true`),
-/// evaluating registered columns once. With `per_rank = false` (default) the
-/// frame is MPI-gathered to rank 0, which writes one file; otherwise each rank
-/// writes its own. Dispatches to the [`DumpRegistry`] format writer named by
-/// `[dump] format`; unknown formats warn rather than fail.
+#[allow(clippy::useless_conversion)]
 pub(crate) fn dump_atoms_inner(
     atoms: &Atom,
     registry: &AtomDataRegistry,
@@ -146,8 +111,6 @@ pub(crate) fn dump_atoms_inner(
         None => "dump".to_string(),
     };
 
-    // Evaluate registered callbacks (only when dump is actually written). Each
-    // returns one value per LOCAL atom; ghost atoms (if included) are padded.
     let scalar_data: Vec<(String, Vec<f64>)> = dump_reg
         .scalar_fns
         .borrow()
@@ -161,8 +124,6 @@ pub(crate) fn dump_atoms_inner(
         .map(|(name, f)| (name.clone(), f(atoms, registry)))
         .collect();
 
-    // Build this rank's frame. With ghosts, range is all atoms; the IsGhost
-    // column flags indices >= nlocal.
     let nlocal = atoms.nlocal() as usize;
     let count = if dump_config.ghost {
         atoms.len()
@@ -176,26 +137,30 @@ pub(crate) fn dump_atoms_inner(
         ..Default::default()
     };
     frame.tag.reserve(count);
+    frame.atom_type.reserve(count);
+    frame.pos.reserve(count);
+    frame.vel.reserve(count);
+    frame.force.reserve(count);
+    frame.radius.reserve(count);
     for i in 0..count {
-        frame.tag.push(atoms.tag[i] as u64);
-        frame.atom_type.push(atoms.atom_type[i] as u64);
-        // DumpFrame keeps an f64 output format independent of build precision.
+        frame.tag.push(u64::from(atoms.tag[i]));
+        frame.atom_type.push(u64::from(atoms.atom_type[i]));
         frame.pos.push([
-            atoms.pos[i][0] as f64,
-            atoms.pos[i][1] as f64,
-            atoms.pos[i][2] as f64,
+            f64::from(atoms.pos[i][0]),
+            f64::from(atoms.pos[i][1]),
+            f64::from(atoms.pos[i][2]),
         ]);
         frame.vel.push([
-            atoms.vel[i][0] as f64,
-            atoms.vel[i][1] as f64,
-            atoms.vel[i][2] as f64,
+            f64::from(atoms.vel[i][0]),
+            f64::from(atoms.vel[i][1]),
+            f64::from(atoms.vel[i][2]),
         ]);
         frame.force.push([
-            atoms.force[i][0] as f64,
-            atoms.force[i][1] as f64,
-            atoms.force[i][2] as f64,
+            f64::from(atoms.force[i][0]),
+            f64::from(atoms.force[i][1]),
+            f64::from(atoms.force[i][2]),
         ]);
-        frame.radius.push(atoms.cutoff_radius[i] as f64);
+        frame.radius.push(f64::from(atoms.cutoff_radius[i]));
         if let Some(g) = &mut frame.is_ghost {
             g.push(i >= nlocal);
         }
@@ -220,12 +185,10 @@ pub(crate) fn dump_atoms_inner(
         .collect();
 
     if dump_config.per_rank {
-        // One file per rank — no gather.
         frame.path_stem = format!("{}/dump_{}_rank{}", base_dir, step, comm.rank());
         fs::create_dir_all(&base_dir)?;
         write_frame(dump_reg, dump_config, &frame)?;
     } else {
-        // Gather every rank's atoms to rank 0, which writes a single file.
         let is_root = gather_frame_to_root(comm, &mut frame);
         if is_root {
             frame.path_stem = format!("{}/dump_{}", base_dir, step);
@@ -236,7 +199,6 @@ pub(crate) fn dump_atoms_inner(
     Ok(())
 }
 
-/// Dispatch a built frame to the configured format writer.
 fn write_frame(
     dump_reg: &DumpRegistry,
     dump_config: &DumpConfig,
@@ -253,16 +215,12 @@ fn write_frame(
     Ok(())
 }
 
-/// Gather every rank's atoms into `frame` on rank 0 via point-to-point
-/// communication (works with or without the MPI backend). Returns `true` on the
-/// root rank (which now holds all atoms and should write); `false` elsewhere.
 fn gather_frame_to_root(comm: &CommResource, frame: &mut DumpFrame) -> bool {
     let size = comm.size();
     if size <= 1 {
-        return true; // single rank already holds everything
+        return true;
     }
     if comm.rank() == 0 {
-        // Receive each peer's packed atoms in rank order and append.
         for src in 1..size {
             let buf = comm.0.recv_f64(src);
             frame.push_unpacked(&buf);

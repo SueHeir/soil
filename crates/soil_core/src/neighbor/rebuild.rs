@@ -250,4 +250,52 @@ mod tests {
             "atom arrival on previously empty rank must trigger rebuild"
         );
     }
+
+    #[test]
+    fn displacement_exceeded_full_pbc_branchless_wraps_and_triggers() {
+        let mut atoms = atom_with_radii(&[0.5, 0.5]);
+        atoms.pos[0] = [real(0.05), real(9.95), real(0.05)];
+        atoms.pos[1] = [real(5.0), real(5.0), real(5.0)];
+        let mut neighbor = Neighbor::new();
+        neighbor.skin_fraction = 1.4;
+        neighbor.pbc_box = [10.0, 10.0, 10.0];
+        neighbor.pbc_flags = [true, true, true];
+        save_build_positions(&atoms, &mut neighbor);
+
+        atoms.pos[0] = [real(9.95), real(0.05), real(9.95)];
+        assert!(!displacement_exceeded(&atoms, &neighbor));
+
+        atoms.pos[0] = [real(9.80), real(0.05), real(9.95)];
+        assert!(displacement_exceeded(&atoms, &neighbor));
+
+        atoms.pos[0] = [real(0.05), real(9.95), real(0.05)];
+        atoms.cutoff_radius[1] = real(0.55);
+        assert!(displacement_exceeded(&atoms, &neighbor));
+    }
+
+    #[test]
+    fn displacement_exceeded_partial_pbc_wraps_periodic_axes_only() {
+        let mut atoms = atom_with_radii(&[0.5, 0.5]);
+        atoms.pos[0] = [real(0.05), real(0.05), real(9.95)];
+        atoms.pos[1] = [real(9.95), real(9.95), real(0.05)];
+        let mut neighbor = Neighbor::new();
+        neighbor.skin_fraction = 1.4;
+        neighbor.pbc_box = [10.0, 10.0, 10.0];
+        neighbor.pbc_flags = [true, false, true];
+        save_build_positions(&atoms, &mut neighbor);
+
+        atoms.pos[0] = [real(9.95), real(0.08), real(0.05)];
+        atoms.pos[1] = [real(0.05), real(9.92), real(9.95)];
+        assert!(!displacement_exceeded(&atoms, &neighbor));
+
+        atoms.pos[0][1] = real(9.95);
+        assert!(displacement_exceeded(&atoms, &neighbor));
+
+        atoms.pos[0] = [real(0.05), real(0.05), real(9.95)];
+        atoms.pos[1] = [real(9.95), real(9.95), real(0.05)];
+        neighbor.pbc_flags = [false, true, false];
+        atoms.pos[0][1] = real(9.95);
+        atoms.pos[1][1] = real(0.05);
+        assert!(!displacement_exceeded(&atoms, &neighbor));
+    }
 }

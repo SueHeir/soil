@@ -1,10 +1,4 @@
-//! SOIL-tier virial thermo reduction validation.
-//!
-//! The input file declares a small set of pair-force contributions. This
-//! example distributes those contributions across MPI ranks, accumulates them
-//! through [`soil_core::VirialStress::add_pair`], and lets `soil_print` publish
-//! the globally all-reduced `virial_xx..virial_yz` thermo columns. The sweep
-//! checks those printed columns against the analytic tensor.
+//! MPI validation that `VirialStress::add_pair` reduces accurately into `soil_print` thermo columns.
 
 use std::fs;
 

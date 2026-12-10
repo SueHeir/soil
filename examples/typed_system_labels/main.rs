@@ -46,8 +46,6 @@ fn organizes(case: &Case) -> bool {
                         ParticleSimScheduleSet::PreNeighbor,
                     );
                 }
-                // This is the same required sort -> borders seam registered by
-                // CommunicationPlugin, expressed here as a minimal matrix case.
                 scheduler.add_update_system(
                     borders.label(soil_core::BORDERS).requires(SORT_ATOMS),
                     ParticleSimScheduleSet::PreNeighbor,

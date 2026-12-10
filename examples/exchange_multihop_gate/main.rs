@@ -1,9 +1,4 @@
-//! Release-build gate for SOIL's currently single-hop atom exchange.
-//!
-//! Run through `sweep.py`; it starts four x-decomposed MPI ranks and seeds one
-//! atom on rank 0 at a coordinate owned by rank 2. A single neighbor exchange can
-//! only move that atom to rank 1, so the substrate must stop with a hard,
-//! actionable error instead of leaving the atom mis-owned.
+//! MPI release-build gate verifying single-hop exchange rejects a two-rank migration.
 
 use std::{any::TypeId, fs};
 
@@ -51,7 +46,7 @@ fn main() {
 
         ParticleStore::new(atoms, registry)
             .push_default_local(1)
-            .expect("seed the deliberately mis-owned atom");
+            .expect("seed mis-owned atom");
         atoms.tag[0] = 42;
         atoms.pos[0] = [0.625, 0.5, 0.5];
         atoms.cutoff_radius[0] = 0.01;
@@ -59,8 +54,7 @@ fn main() {
         atoms.inv_mass[0] = 1.0;
     }
 
-    // One full-rebuild step runs PBC, exchange, and then neighbor rebuild. The
-    // exchange postcondition should panic before a mis-owned atom reaches bins.
+    // Exchange must panic before the mis-owned atom reaches neighbor binning.
     app.run();
     app.run_cleanup();
 

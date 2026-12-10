@@ -2,7 +2,7 @@
 
 This MPI validation checks SOIL's release-build behavior when an atom would need
 more than one neighbor hop during exchange. Four ranks split x into quarters; rank
-0 deliberately owns one atom at `x=0.625`, which belongs to rank 2. Because the
+0 seeds one atom at `x=0.625`, which belongs to rank 2. Because the
 current exchange implementation is single-hop, the run must stop with an
 actionable error before the atom can be mis-binned.
 

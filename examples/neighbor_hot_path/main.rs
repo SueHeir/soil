@@ -1,8 +1,4 @@
-//! Validation and microbenchmark driver for the SOIL neighbor distance kernel.
-//!
-//! The checked-in TOML describes deterministic uniform and polydisperse particle
-//! clouds. For each case this example builds scalar and SIMD-requested neighbor
-//! lists, verifies identical pairs, then reports a compact timing line.
+//! Validation and microbenchmark comparing scalar and SIMD neighbor distance kernels.
 
 use std::hint::black_box;
 use std::path::PathBuf;
@@ -65,11 +61,13 @@ fn build_atoms(case: &CaseConfig) -> Atom {
                     margin + iy as f64 * case.spacing - 0.5 * wobble,
                     margin + iz as f64 * case.spacing + 0.25 * wobble,
                 ];
+                // SAFETY: Standalone Atom with no registered AtomData columns.
                 unsafe { atoms.push_test_atom(tag, pos, radius_for(case, tag as usize), 1.0) };
                 tag += 1;
             }
         }
     }
+    // SAFETY: Matches the `tag` pushed local atoms and 0 ghosts.
     unsafe { atoms.set_layout_unchecked(tag, 0, tag as u64) };
     atoms
 }

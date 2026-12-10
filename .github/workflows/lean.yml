@@ -1,0 +1,26 @@
+name: Lean 4 Proofs
+
+on:
+  push:
+    branches: [main]
+    paths: ["proof/**", ".github/workflows/lean.yml"]
+  pull_request:
+    paths: ["proof/**", ".github/workflows/lean.yml"]
+
+jobs:
+  lean:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan and Lean 4
+        run: |
+          curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build and check zero sorry
+        working-directory: proof
+        run: |
+          lake build
+          if grep -rnE '\b(sorry|admit)\b' SoilProof.lean SoilProof/; then
+            echo "Found sorry/admit in Lean proofs!"
+            exit 1
+          fi

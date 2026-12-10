@@ -1,0 +1,6 @@
+name = "SoilProof"
+version = "0.1.0"
+defaultTargets = ["SoilProof"]
+
+[[lean_lib]]
+name = "SoilProof"

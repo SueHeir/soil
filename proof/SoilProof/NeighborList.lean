@@ -1,0 +1,2 @@
+namespace SoilProof.NeighborList
+end SoilProof.NeighborList

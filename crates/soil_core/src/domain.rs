@@ -1,10 +1,4 @@
 //! Simulation box geometry, domain decomposition, and periodic boundary conditions.
-//!
-//! This module provides:
-//! - [`Domain`]: runtime state for box boundaries, sub-domain bounds, and periodicity
-//! - [`DomainConfig`]: TOML `[domain]` section with boundary types and box extents
-//! - [`decompose_domain`]: uniform Cartesian grid decomposition across MPI ranks
-//! - [`DomainPlugin`]: registers setup, PBC wrapping, and shrink-wrap systems
 
 use std::fmt;
 
@@ -42,6 +36,11 @@ impl SystemLabel for PbcSystem {
 /// Stable scheduler key for [`pbc`].
 pub const PBC: SystemKey<PbcSystem> = SystemKey::new();
 
+#[inline]
+fn to_f64(x: impl Into<f64>) -> f64 {
+    x.into()
+}
+
 fn default_one_f64() -> f64 {
     1.0
 }
@@ -50,61 +49,50 @@ fn default_periodic() -> BoundaryType {
 }
 
 /// Boundary condition type for a single axis.
-///
-/// - `Periodic`: atoms that exit one side re-enter from the opposite side.
-/// - `Fixed`: the box boundary is static; atoms leaving are removed.
-/// - `ShrinkWrap`: the box boundary automatically adjusts each step to
-///   encompass all atoms (plus padding), like LAMMPS `boundary s`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BoundaryType {
     /// Atoms exiting one face re-enter from the opposite face.
+    #[default]
     Periodic,
     /// Static box face; atoms that leave the box are removed.
     Fixed,
-    /// Box face auto-adjusts each step to wrap all atoms (plus padding).
+    /// Box face auto-adjusts each step to encompass all atoms plus padding.
     ShrinkWrap,
 }
 
-impl Default for BoundaryType {
-    fn default() -> Self {
-        BoundaryType::Periodic
-    }
-}
-
+/// TOML `[domain]` simulation box boundaries and boundary types.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
-/// TOML `[domain]` — simulation box boundaries and boundary types.
 pub struct DomainConfig {
-    /// Lower x boundary of the simulation box (simulation units, e.g. meters for DEM).
+    /// Lower x boundary of the simulation box.
     #[serde(default, alias = "x_lo")]
     pub x_low: f64,
-    /// Upper x boundary of the simulation box (simulation units).
+    /// Upper x boundary of the simulation box.
     #[serde(default = "default_one_f64", alias = "x_hi")]
     pub x_high: f64,
-    /// Lower y boundary of the simulation box (simulation units).
+    /// Lower y boundary of the simulation box.
     #[serde(default, alias = "y_lo")]
     pub y_low: f64,
-    /// Upper y boundary of the simulation box (simulation units).
+    /// Upper y boundary of the simulation box.
     #[serde(default = "default_one_f64", alias = "y_hi")]
     pub y_high: f64,
-    /// Lower z boundary of the simulation box (simulation units).
+    /// Lower z boundary of the simulation box.
     #[serde(default, alias = "z_lo")]
     pub z_low: f64,
-    /// Upper z boundary of the simulation box (simulation units).
+    /// Upper z boundary of the simulation box.
     #[serde(default = "default_one_f64", alias = "z_hi")]
     pub z_high: f64,
-    /// Boundary type for the x axis: "periodic", "fixed", or "shrink-wrap".
+    /// Boundary type for the x axis.
     #[serde(default = "default_periodic")]
     pub boundary_x: BoundaryType,
-    /// Boundary type for the y axis: "periodic", "fixed", or "shrink-wrap".
+    /// Boundary type for the y axis.
     #[serde(default = "default_periodic")]
     pub boundary_y: BoundaryType,
-    /// Boundary type for the z axis: "periodic", "fixed", or "shrink-wrap".
+    /// Boundary type for the z axis.
     #[serde(default = "default_periodic")]
     pub boundary_z: BoundaryType,
-    /// Padding added on each side of shrink-wrap boundaries (simulation units).
-    /// Defaults to 0.0 (auto-computed from max particle cutoff radius).
+    /// Padding added on each side of shrink-wrap boundaries (`0.0` = auto).
     #[serde(default)]
     pub shrink_wrap_padding: f64,
 }
@@ -158,7 +146,7 @@ impl fmt::Display for DomainValidationError {
 
 impl std::error::Error for DomainValidationError {}
 
-/// Simulation box geometry: global boundaries, sub-domain bounds, and periodicity.
+/// Simulation box geometry, sub-domain bounds, tilt factors, and boundary types.
 pub struct Domain {
     /// Global lower box corner `[x, y, z]`.
     pub boundaries_low: [f64; 3],
@@ -168,41 +156,29 @@ pub struct Domain {
     pub sub_domain_low: [f64; 3],
     /// Upper corner of this rank's sub-domain `[x, y, z]`.
     pub sub_domain_high: [f64; 3],
-    /// Per-axis extent of this rank's sub-domain (`sub_domain_high - sub_domain_low`).
+    /// Per-axis extent of this rank's sub-domain.
     pub sub_length: [f64; 3],
     /// Global box volume.
     pub volume: f64,
-    /// Per-axis extent of the global box (`boundaries_high - boundaries_low`).
+    /// Per-axis extent of the global box.
     pub size: [f64; 3],
-    /// Per-axis boundary type (single source of truth).
+    /// Per-axis boundary condition type.
     pub boundary_type: [BoundaryType; 3],
-    /// Padding for shrink-wrap boundaries. If 0, uses ghost_cutoff as padding.
+    /// Shrink-wrap padding (`0.0` falls back to `ghost_cutoff`).
     pub shrink_wrap_padding: f64,
-    /// Set to true whenever shrink-wrap updates domain bounds.
-    /// Cleared by the neighbor system after it recomputes bins.
+    /// Set when domain or sub-domain bounds change; cleared after neighbor rebinning.
     pub bounds_changed: bool,
-    /// Ghost atom communication cutoff. 0 = use per-atom skin * 4.0 (DEM default).
+    /// Ghost atom communication cutoff (`0.0` uses per-atom `cutoff_radius * 4.0`).
     pub ghost_cutoff: f64,
-    /// Triclinic tilt factors `[xy, xz, yz]` of the box edge vectors:
-    /// `a=(Lx,0,0)`, `b=(xy,Ly,0)`, `c=(xz,yz,Lz)`. All zero = orthogonal box.
-    /// Only `xy` is exercised today (Lees–Edwards simple shear); `xz`/`yz` are
-    /// reserved for generality. See [`Domain::x2lamda`] / [`Domain::lamda2x`].
+    /// Upper-triangular triclinic tilt factors `[xy, xz, yz]`.
     pub tilt: [f64; 3],
-    /// `true` when the box is non-orthogonal (any tilt active). Gates the
-    /// triclinic code paths in `pbc`, `borders`/`exchange`, and neighbor binning;
-    /// when `false`, the orthogonal fast paths run unchanged.
+    /// Whether the box is non-orthogonal.
     pub triclinic: bool,
-    /// Velocity of the upper box edges relative to the lower ones, used for the
-    /// Lees–Edwards streaming-velocity remap on periodic crossings. For simple
-    /// shear `boundary_vel = (γ̇·Ly, 0, 0)`. Tied to the shear *rate*, not the
-    /// tilt: a static tilted box has `boundary_vel = 0`.
+    /// Relative velocity of upper box edges for Lees–Edwards velocity remap.
     pub boundary_vel: [f64; 3],
-    /// Sub-domain bounds in fractional (lamda) coordinates, `[p/n, (p+1)/n]` per
-    /// dimension. Used to classify atom ownership for ghost/exchange comm when
-    /// the box is triclinic (in lamda space the tilted box is a unit cube, so the
-    /// orthogonal single-hop-per-dim decomposition still applies).
+    /// Lower sub-domain bound in fractional (lamda) coordinates.
     pub sub_lamda_low: [f64; 3],
-    /// Upper sub-domain bound in fractional (lamda) coordinates; see [`sub_lamda_low`](Self::sub_lamda_low).
+    /// Upper sub-domain bound in fractional (lamda) coordinates.
     pub sub_lamda_high: [f64; 3],
 }
 
@@ -213,8 +189,7 @@ impl Default for Domain {
 }
 
 impl Domain {
-    /// Create a unit-cube [`Domain`] (box `[0,1]³`, single sub-domain, fully periodic).
-    /// Real bounds are set later from [`DomainConfig`] during setup.
+    /// Create a unit-cube `[0, 1]^3` periodic [`Domain`].
     pub fn new() -> Self {
         Domain {
             boundaries_high: [1.0; 3],
@@ -236,7 +211,7 @@ impl Domain {
         }
     }
 
-    /// Recompute derived fields (size, sub_length, volume) after bounds change.
+    /// Recompute `size`, `sub_length`, and `volume` from current bounds.
     pub fn update_derived(&mut self) {
         for d in 0..3 {
             self.size[d] = self.boundaries_high[d] - self.boundaries_low[d];
@@ -257,7 +232,7 @@ impl Domain {
         self.boundary_type[d] == BoundaryType::ShrinkWrap
     }
 
-    /// Return periodic flags as a `[bool; 3]` array (convenience for bulk assignment).
+    /// Return periodic flags as `[x, y, z]`.
     pub fn periodic_flags(&self) -> [bool; 3] {
         [
             self.is_periodic(0),
@@ -266,18 +241,7 @@ impl Domain {
         ]
     }
 
-    /// Convert a real-space point to fractional (lamda) box coordinates, where the
-    /// (possibly tilted) box maps onto the unit cube `[0,1)³`.
-    ///
-    /// With box origin `boundaries_low`, edge lengths `size = [Lx,Ly,Lz]`, and
-    /// upper-triangular tilt `H = [[Lx, xy, xz],[0, Ly, yz],[0, 0, Lz]]`, the
-    /// forward map is `r = origin + H·λ`. This inverts it (back-substitution):
-    /// ```text
-    /// λz = (z - z0) / Lz
-    /// λy = (y - y0 - yz·λz) / Ly
-    /// λx = (x - x0 - xy·λy - xz·λz) / Lx
-    /// ```
-    /// Reduces to the plain `(r - origin)/size` when all tilts are zero.
+    /// Convert a real-space point to fractional (lamda) coordinates in `[0, 1)^3`.
     #[inline]
     pub fn x2lamda(&self, r: [f64; 3]) -> [f64; 3] {
         let [xy, xz, yz] = self.tilt;
@@ -287,8 +251,7 @@ impl Domain {
         [lx, ly, lz]
     }
 
-    /// Convert fractional (lamda) box coordinates back to real space:
-    /// `r = origin + H·λ`. Inverse of [`x2lamda`](Self::x2lamda).
+    /// Convert fractional (lamda) box coordinates back to real space (`r = origin + H * lam`).
     #[inline]
     pub fn lamda2x(&self, lam: [f64; 3]) -> [f64; 3] {
         let [xy, xz, yz] = self.tilt;
@@ -299,8 +262,6 @@ impl Domain {
         ]
     }
 }
-
-// ── Domain decomposition ─────────────────────────────────────────────────────
 
 /// Compute [`Domain`] from config using uniform Cartesian grid decomposition.
 pub fn decompose_domain(config: &DomainConfig, comm: &dyn CommBackend) -> Domain {
@@ -316,35 +277,30 @@ pub fn decompose_domain(config: &DomainConfig, comm: &dyn CommBackend) -> Domain
     let proc_decomp = comm.processor_decomposition();
     let proc_pos = comm.processor_position();
 
-    let delta_x = size[0] / proc_decomp[0] as f64;
-    let delta_y = size[1] / proc_decomp[1] as f64;
-    let delta_z = size[2] / proc_decomp[2] as f64;
+    let mut sub_domain_low = [0.0; 3];
+    let mut sub_domain_high = [0.0; 3];
+    let mut sub_length = [0.0; 3];
+    let mut sub_lamda_low = [0.0; 3];
+    let mut sub_lamda_high = [0.0; 3];
 
-    let sub_domain_low = [
-        boundaries_low[0] + delta_x * proc_pos[0] as f64,
-        boundaries_low[1] + delta_y * proc_pos[1] as f64,
-        boundaries_low[2] + delta_z * proc_pos[2] as f64,
-    ];
-    let sub_domain_high = [
-        boundaries_low[0] + delta_x * (1 + proc_pos[0]) as f64,
-        boundaries_low[1] + delta_y * (1 + proc_pos[1]) as f64,
-        boundaries_low[2] + delta_z * (1 + proc_pos[2]) as f64,
-    ];
-    let sub_length = [delta_x, delta_y, delta_z];
-
-    // Sub-domain bounds in fractional (lamda) coordinates: a uniform Cartesian
-    // split of the unit cube, independent of any box tilt. Used by the triclinic
-    // comm/exchange paths.
-    let sub_lamda_low = [
-        proc_pos[0] as f64 / proc_decomp[0] as f64,
-        proc_pos[1] as f64 / proc_decomp[1] as f64,
-        proc_pos[2] as f64 / proc_decomp[2] as f64,
-    ];
-    let sub_lamda_high = [
-        (1 + proc_pos[0]) as f64 / proc_decomp[0] as f64,
-        (1 + proc_pos[1]) as f64 / proc_decomp[1] as f64,
-        (1 + proc_pos[2]) as f64 / proc_decomp[2] as f64,
-    ];
+    for d in 0..3 {
+        let n = proc_decomp[d];
+        let p = proc_pos[d];
+        let delta = size[d] / n as f64;
+        sub_domain_low[d] = boundaries_low[d] + delta * p as f64;
+        sub_domain_high[d] = if p + 1 == n {
+            boundaries_high[d]
+        } else {
+            boundaries_low[d] + delta * (p + 1) as f64
+        };
+        sub_length[d] = sub_domain_high[d] - sub_domain_low[d];
+        sub_lamda_low[d] = p as f64 / n as f64;
+        sub_lamda_high[d] = if p + 1 == n {
+            1.0
+        } else {
+            (p + 1) as f64 / n as f64
+        };
+    }
 
     Domain {
         boundaries_low,
@@ -387,14 +343,7 @@ pub fn try_decompose_domain(
     Ok(decompose_domain(config, comm))
 }
 
-// ── Dynamic load balancing (roadmap step 5) ──────────────────────────────────
-
-/// Equal-count split planes along one axis from a global particle histogram.
-/// Returns `px + 1` planes spanning `[lo, hi]`: plane `r` is rank `r`'s low edge
-/// and plane `r+1` its high edge, chosen so each rank owns ~`total/px` particles
-/// (linear interpolation within the boundary bin). Pure — no MPI; the comm-driven
-/// [`rebalance_x`] builds the global histogram and calls this. Degenerate inputs
-/// (no particles, `px < 2`) fall back to an even geometric split.
+/// Compute `px + 1` equal-count split planes spanning `[lo, hi]` from a particle histogram.
 pub fn balanced_planes(hist: &[f64], lo: f64, hi: f64, px: usize) -> Vec<f64> {
     let nbins = hist.len();
     let w = (hi - lo) / nbins.max(1) as f64;
@@ -409,7 +358,8 @@ pub fn balanced_planes(hist: &[f64], lo: f64, hi: f64, px: usize) -> Vec<f64> {
     }
     let mut cum = 0.0;
     let mut b = 0usize;
-    for r in 1..px {
+    for (i, plane) in planes[1..px].iter_mut().enumerate() {
+        let r = i + 1;
         let target = total * r as f64 / px as f64;
         while b < nbins && cum + hist[b] < target {
             cum += hist[b];
@@ -420,27 +370,26 @@ pub fn balanced_planes(hist: &[f64], lo: f64, hi: f64, px: usize) -> Vec<f64> {
         } else {
             0.0
         };
-        planes[r] = (lo + (b as f64 + frac) * w).clamp(lo, hi);
+        *plane = (lo + (b as f64 + frac) * w).clamp(lo, hi);
     }
     planes
 }
 
-/// Rebalance the decomposed x-axis so each rank owns ~equal particle counts, then
-/// flag `bounds_changed` to trigger atom re-exchange + neighbour rebuild. Physics
-/// is decomposition-invariant, so a periodically-rebalanced run must reproduce a
-/// static one. Uses only `all_reduce_sum` (one reduction per bin), so it works for
-/// any rank count without an all-gather.
+/// Rebalance x-axis sub-domain bounds by global particle count and set `bounds_changed`.
 pub fn rebalance_x(atoms: &Atom, domain: &mut Domain, comm: &dyn CommBackend, nbins: usize) {
     let px = comm.processor_decomposition()[0] as usize;
-    if px < 2 {
-        return;
-    }
     let lo = domain.boundaries_low[0];
     let hi = domain.boundaries_high[0];
-    let w = (hi - lo) / nbins.max(1) as f64;
+    if px < 2 || hi <= lo {
+        return;
+    }
+    let nbins = nbins.max(1);
+    let w = (hi - lo) / nbins as f64;
     let mut hist = vec![0.0f64; nbins];
     for i in 0..atoms.nlocal as usize {
-        let b = (((atoms.pos[i][0] as f64 - lo) / w).floor() as usize).min(nbins - 1);
+        let b = ((to_f64(atoms.pos[i][0]) - lo) / w)
+            .floor()
+            .clamp(0.0, (nbins - 1) as f64) as usize;
         hist[b] += 1.0;
     }
     for h in hist.iter_mut() {
@@ -456,9 +405,9 @@ pub fn rebalance_x(atoms: &Atom, domain: &mut Domain, comm: &dyn CommBackend, nb
     domain.bounds_changed = true;
 }
 
-/// Cadence + resolution for periodic dynamic load balancing.
+/// Cadence and histogram resolution for periodic dynamic load balancing.
 pub struct LoadBalanceConfig {
-    /// Rebalance every `every`-th invocation (0 disables).
+    /// Rebalance every `every`-th step (`0` disables).
     pub every: usize,
     /// Histogram bins along the balanced axis.
     pub nbins: usize,
@@ -467,8 +416,6 @@ pub struct LoadBalanceConfig {
 #[derive(Default)]
 struct LoadBalanceCounter(usize);
 
-/// Rebalance the x-decomposition by particle count every `every`-th step, at
-/// `PreExchange`, so the following `Exchange` migrates atoms to their new owners.
 fn load_balance_system(
     atoms: Res<Atom>,
     mut domain: ResMut<Domain>,
@@ -477,19 +424,17 @@ fn load_balance_system(
     mut counter: ResMut<LoadBalanceCounter>,
 ) {
     counter.0 += 1;
-    if cfg.every == 0 || counter.0 % cfg.every != 0 {
+    if cfg.every == 0 || !counter.0.is_multiple_of(cfg.every) {
         return;
     }
     rebalance_x(&atoms, &mut domain, &**comm, cfg.nbins);
 }
 
-/// Periodic dynamic 1D load balancing (roadmap step 5). Add to the app to rebalance
-/// the x-decomposition by particle count every `every` steps. Physics is
-/// decomposition-invariant, so a rebalanced run reproduces a static one.
+/// Registers periodic 1D x-axis dynamic load balancing at `PreExchange`.
 pub struct LoadBalancePlugin {
-    /// Rebalance every `every` steps (0 disables rebalancing).
+    /// Rebalance every `every` steps (`0` disables).
     pub every: usize,
-    /// Number of histogram bins used to find balanced cut planes along x.
+    /// Number of histogram bins along x.
     pub nbins: usize,
 }
 
@@ -613,31 +558,28 @@ pub fn domain_read_input(
     *domain = decompose_domain(&config, &**comm);
 }
 
-/// Core shrink-wrap logic: update domain bounds to encompass all atom positions + padding.
-///
-/// Returns `true` if any bounds changed. This is extracted as a standalone function
-/// so it can be unit-tested without the ECS resource wrappers.
-///
-/// **MPI note**: Shrink-wrap is currently single-process only (validated in
-/// `domain_read_input`). Future MPI support would need `all_reduce_min/max` for
-/// global extremes and correct sub-domain bound updates per rank.
+/// Update shrink-wrap bounds to encompass all local positions plus padding; returns `true` if changed.
 pub fn shrink_wrap_update(domain: &mut Domain, positions: &[[f64; 3]], nlocal: usize) -> bool {
+    shrink_wrap_update_impl(domain, positions, nlocal)
+}
+
+fn shrink_wrap_update_impl<T: Copy + Into<f64>>(
+    domain: &mut Domain,
+    positions: &[[T; 3]],
+    nlocal: usize,
+) -> bool {
+    let nlocal = nlocal.min(positions.len());
     let any_shrink =
         domain.is_shrink_wrap(0) || domain.is_shrink_wrap(1) || domain.is_shrink_wrap(2);
     if !any_shrink || nlocal == 0 {
         return false;
     }
 
-    // Padding: use explicit value if > 0, otherwise fall back to ghost_cutoff.
-    // ghost_cutoff encompasses the max pairwise interaction distance + skin buffer,
-    // so it is a conservative but safe choice for any unit system.
     let padding = if domain.shrink_wrap_padding > 0.0 {
         domain.shrink_wrap_padding
     } else if domain.ghost_cutoff > 0.0 {
         domain.ghost_cutoff
     } else {
-        // ghost_cutoff not yet set (shrink_wrap runs before neighbor_setup on first step).
-        // Use 1% of the current domain size as a unit-independent fallback.
         let max_size = domain.size[0].max(domain.size[1]).max(domain.size[2]);
         if max_size > 0.0 {
             max_size * 0.01
@@ -653,31 +595,23 @@ pub fn shrink_wrap_update(domain: &mut Domain, positions: &[[f64; 3]], nlocal: u
             continue;
         }
 
-        // Find min/max positions on this axis
-        let mut pos_min = f64::MAX;
-        let mut pos_max = f64::MIN;
+        let mut pos_min = f64::INFINITY;
+        let mut pos_max = f64::NEG_INFINITY;
         for pos in &positions[..nlocal] {
-            let p = pos[d];
-            if p < pos_min {
-                pos_min = p;
-            }
-            if p > pos_max {
-                pos_max = p;
-            }
+            let p: f64 = pos[d].into();
+            pos_min = pos_min.min(p);
+            pos_max = pos_max.max(p);
         }
 
         let new_low = pos_min - padding;
         let new_high = pos_max + padding;
 
-        // Check if bounds actually changed (with tolerance to avoid churn)
         let tol = 1e-12;
         if (new_low - domain.boundaries_low[d]).abs() > tol
             || (new_high - domain.boundaries_high[d]).abs() > tol
         {
             domain.boundaries_low[d] = new_low;
             domain.boundaries_high[d] = new_high;
-            // Single-process: sub-domain = global domain.
-            // TODO: For MPI, sub-domain bounds must be recomputed via domain decomposition.
             domain.sub_domain_low[d] = new_low;
             domain.sub_domain_high[d] = new_high;
             changed = true;
@@ -691,40 +625,28 @@ pub fn shrink_wrap_update(domain: &mut Domain, positions: &[[f64; 3]], nlocal: u
     changed
 }
 
-/// ECS system wrapper: update shrink-wrap boundaries each step.
-///
-/// Runs at `PreExchange` before `pbc`. Delegates to [`shrink_wrap_update`].
+/// Update shrink-wrap boundaries each step at `PreExchange` before [`pbc`].
 pub fn shrink_wrap(atoms: Res<Atom>, mut domain: ResMut<Domain>) {
-    // shrink_wrap_update works in f64; convert the local `Real` positions at the
-    // boundary (shrink-wrap is single-process and rare, so the copy is cheap).
-    let nlocal = atoms.nlocal as usize;
-    let positions_f64: Vec<[f64; 3]> = atoms.pos[..nlocal]
-        .iter()
-        .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
-        .collect();
-    shrink_wrap_update(&mut domain, &positions_f64, nlocal);
+    shrink_wrap_update_impl(&mut domain, &atoms.pos, atoms.nlocal as usize);
 }
 
-/// Wrap a position into [low, low+size) with periodic boundaries.
-/// Returns (new_pos, image_delta) where image_delta is +1/-1/0.
 #[inline]
-fn wrap_periodic(mut pos: f64, low: f64, size: f64) -> (f64, i32) {
+fn wrap_periodic(pos: f64, low: f64, size: f64) -> (f64, i32) {
     let high = low + size;
-    if pos < low {
-        pos += size;
-        (pos, -1)
-    } else if pos >= high {
-        pos -= size;
-        (pos, 1)
-    } else {
-        (pos, 0)
+    if size <= 0.0 || (pos >= low && pos < high) {
+        return (pos, 0);
     }
+    let mut shift = ((pos - low) / size).floor() as i32;
+    let mut wrapped = pos - f64::from(shift) * size;
+    // Sub-ULP below `low` can round up to `high` after adding `size`.
+    if wrapped >= high {
+        wrapped = low;
+        shift += 1;
+    }
+    (wrapped, shift)
 }
 
-/// Apply periodic boundary conditions: wrap positions on periodic axes,
-/// remove out-of-bounds atoms on fixed/shrink-wrap axes.
-///
-/// Gated by `run_if(in_state(CommState::FullRebuild))` — only runs on full rebuild steps.
+/// Wrap local atoms across periodic faces and remove out-of-bounds atoms on non-periodic axes.
 pub fn pbc(
     mut atoms: ResMut<Atom>,
     domain: Res<Domain>,
@@ -742,27 +664,23 @@ pub fn pbc(
     }
 
     if periodic[0] && periodic[1] && periodic[2] {
-        // Fast path: fully periodic, no removals possible (local atoms only, ghosts live outside box)
         for i in 0..atoms.nlocal as usize {
             for d in 0..3 {
-                // `pos` is `Real` (f32 in mixed/single); wrap in f64 then store back.
-                let (new_pos, delta) = wrap_periodic(atoms.pos[i][d] as f64, low[d], size[d]);
+                let (new_pos, delta) = wrap_periodic(to_f64(atoms.pos[i][d]), low[d], size[d]);
                 atoms.pos[i][d] = new_pos as Real;
                 atoms.image[i][d] += delta;
             }
         }
     } else {
-        // Slow path: non-periodic axes may require removal (local atoms only).
-        // Shrink-wrap axes: atoms are always inside bounds (shrink_wrap ran first),
-        // so the out-of-bounds check is a no-op — but it's harmless and correct.
         let mut removed = 0usize;
         'outer: for i in (0..atoms.nlocal as usize).rev() {
             for d in 0..3 {
+                let coord = to_f64(atoms.pos[i][d]);
                 if periodic[d] {
-                    let (new_pos, delta) = wrap_periodic(atoms.pos[i][d] as f64, low[d], size[d]);
+                    let (new_pos, delta) = wrap_periodic(coord, low[d], size[d]);
                     atoms.pos[i][d] = new_pos as Real;
                     atoms.image[i][d] += delta;
-                } else if (atoms.pos[i][d] as f64) < low[d] || (atoms.pos[i][d] as f64) >= high[d] {
+                } else if coord < low[d] || coord >= high[d] {
                     crate::ParticleStore::new(&mut atoms, &registry)
                         .swap_remove(i)
                         .expect("pbc found misaligned particle columns");
@@ -771,22 +689,12 @@ pub fn pbc(
                 }
             }
         }
-        // Update nlocal and force full rebuild since sendlists are stale.
         if removed > 0 {
             comm_state.0 = CommState::FullRebuild;
         }
     }
 }
 
-/// Triclinic periodic boundary conditions (used when `domain.triclinic`).
-///
-/// Wraps each local atom in fractional (lamda) coordinates — where the tilted box
-/// is the unit cube — so a crossing of the gradient (y) face automatically picks
-/// up the box's x-tilt via [`Domain::lamda2x`]. On top of the geometric wrap it
-/// applies the **Lees–Edwards streaming-velocity remap** (`remap v`): an atom that
-/// wraps across the y face by `Δi_y` images has its velocity shifted by
-/// `−Δi_y · boundary_vel` (the moving-edge velocity jump). Non-periodic axes fall
-/// back to out-of-bounds removal, matching the orthogonal slow path.
 fn pbc_triclinic(
     atoms: &mut Atom,
     domain: &Domain,
@@ -799,21 +707,14 @@ fn pbc_triclinic(
 
     'outer: for i in (0..atoms.nlocal as usize).rev() {
         let pr = atoms.pos[i];
-        let mut lam = domain.x2lamda([pr[0] as f64, pr[1] as f64, pr[2] as f64]);
+        let mut lam = domain.x2lamda([to_f64(pr[0]), to_f64(pr[1]), to_f64(pr[2])]);
         let mut delta = [0i32; 3];
         for d in 0..3 {
             if periodic[d] {
-                // Single-step wrap: an atom moves < 1 box per rebuild interval
-                // (same assumption as the orthogonal `wrap_periodic`).
-                if lam[d] < 0.0 {
-                    lam[d] += 1.0;
-                    delta[d] = -1;
-                } else if lam[d] >= 1.0 {
-                    lam[d] -= 1.0;
-                    delta[d] = 1;
-                }
+                let (wrapped, shift) = wrap_periodic(lam[d], 0.0, 1.0);
+                lam[d] = wrapped;
+                delta[d] = shift;
             } else if lam[d] < 0.0 || lam[d] >= 1.0 {
-                // Fixed / shrink-wrap axis: atom left the box → remove it.
                 crate::ParticleStore::new(atoms, registry)
                     .swap_remove(i)
                     .expect("triclinic pbc found misaligned particle columns");
@@ -821,17 +722,14 @@ fn pbc_triclinic(
                 continue 'outer;
             }
         }
-        // Geometric wrap (the y-image shift carries the x-tilt through lamda2x).
         let x = domain.lamda2x(lam);
         atoms.pos[i] = [x[0] as Real, x[1] as Real, x[2] as Real];
-        for d in 0..3 {
-            atoms.image[i][d] += delta[d];
+        for (img, d) in atoms.image[i].iter_mut().zip(delta) {
+            *img += d;
         }
-        // Lees–Edwards velocity remap: a y-face crossing jumps the streaming
-        // velocity by the moving-edge differential. `delta[1] = +1` means the
-        // atom wrapped down to the slower bottom edge → subtract boundary_vel.
+        // Lees–Edwards streaming-velocity remap on y-face crossings.
         if delta[1] != 0 {
-            let s = delta[1] as f64;
+            let s = f64::from(delta[1]);
             atoms.vel[i][0] -= (s * bvel[0]) as Real;
             atoms.vel[i][1] -= (s * bvel[1]) as Real;
             atoms.vel[i][2] -= (s * bvel[2]) as Real;
@@ -968,24 +866,11 @@ mod tests {
 
     #[test]
     fn rebalance_x_conserves_the_global_atom_set() {
-        // Substrate invariant: dynamic load balancing may only *re-partition* the
-        // atoms across ranks — it must never lose or duplicate one. The existing
-        // `balanced_planes_*` test only checks the plane-computation helper in
-        // isolation; this drives the full `rebalance_x` → re-exchange cycle across
-        // a real multi-rank decomposition and asserts the global atom set is
-        // conserved (count + id/position). A gap between adjacent ranks' new
-        // subdomains would silently drop atoms; an overlap would duplicate them —
-        // both are corruption-class bugs any method on soil (DEM/MD/SPH/Peri)
-        // would inherit.
         let px = 4usize;
         let (lo, hi) = (0.0f64, 40.0f64);
         let n: u32 = 1000;
         let nbins = 200usize;
 
-        // Global atom set with a badly left-skewed x distribution (quadratic
-        // pile-up near `lo`), so the initial uniform decomposition is imbalanced
-        // and a rebalance genuinely has to move the planes. Positions stay
-        // strictly inside (lo, hi) so no PBC remap is needed (u ∈ (0,1)).
         let mut atoms = Atom::new();
         for i in 0..n {
             let u = (i as f64 + 0.5) / n as f64;
@@ -997,21 +882,11 @@ mod tests {
         atoms.nlocal = n;
         atoms.natoms = n as u64;
 
-        // Snapshot the "before" set: tag → stored position (positions must be
-        // carried through redecomposition untouched).
         let before: std::collections::HashMap<u32, [Real; 3]> = (0..n as usize)
             .map(|i| (atoms.tag[i], atoms.pos[i]))
             .collect();
         let global_count = n as usize;
 
-        // Drive `rebalance_x` once per rank — exactly the call
-        // `LoadBalancePlugin::load_balance_system` makes at `PreExchange`. In real
-        // MPI each rank builds a *local* histogram and `all_reduce_sum`s it to the
-        // identical global histogram, so every rank computes the same planes and
-        // picks its own slice. Here we hand the full global atom set to an
-        // identity-all_reduce `SingleProcessComm`: the per-rank local histogram
-        // already equals the global one, so `rebalance_x` yields the same planes a
-        // distributed run would (bin counts are exact integers — no rounding).
         let mut sub_lo = vec![0.0f64; px];
         let mut sub_hi = vec![0.0f64; px];
         for r in 0..px {
@@ -1035,9 +910,6 @@ mod tests {
             );
         }
 
-        // The rebalanced subdomains must tile [lo, hi] with NO gap and NO overlap:
-        // a gap loses atoms, an overlap duplicates them. This contiguity is the
-        // conservation precondition the subsequent exchange relies on.
         assert_eq!(sub_lo[0], lo, "rank 0 must start at the global low edge");
         assert_eq!(
             sub_hi[px - 1],
@@ -1053,13 +925,9 @@ mod tests {
             );
         }
 
-        // Emulate the Exchange redecomposition: assign every atom to the rank whose
-        // new subdomain [sub_lo, sub_hi) owns its x — the same half-open ownership
-        // predicate `exchange()` uses. Counting owners per atom directly exposes
-        // loss (0 owners) and duplication (>1 owner).
         let mut owned: Vec<Vec<usize>> = vec![Vec::new(); px];
         for i in 0..n as usize {
-            let x = atoms.pos[i][0] as f64;
+            let x = to_f64(atoms.pos[i][0]);
             let mut owners = 0;
             for r in 0..px {
                 if x >= sub_lo[r] && x < sub_hi[r] {
@@ -1074,18 +942,15 @@ mod tests {
             );
         }
 
-        // (1) Sum of owned local atom counts across ranks == original global count.
         let total_owned: usize = owned.iter().map(|v| v.len()).sum();
         assert_eq!(
             total_owned, global_count,
             "particle count changed across rebalance (lost or duplicated atoms)",
         );
 
-        // (2) The set of (id, position) after rebalance == the set before. Rebuild
-        // it from the per-rank owned lists and compare against the snapshot.
         let mut after: std::collections::HashMap<u32, [Real; 3]> = std::collections::HashMap::new();
-        for r in 0..px {
-            for &i in &owned[r] {
+        for rank_atoms in &owned {
+            for &i in rank_atoms {
                 let prev = after.insert(atoms.tag[i], atoms.pos[i]);
                 assert!(
                     prev.is_none(),
@@ -1107,16 +972,11 @@ mod tests {
             );
         }
 
-        // Sanity: the rebalance genuinely fired — the skewed input is heavily
-        // imbalanced under the initial uniform decomposition (~half the atoms on
-        // one rank) and must be materially more even afterwards. This guards
-        // against a degenerate "did nothing" pass; the conservation asserts above
-        // are the acceptance criterion.
         let ideal = global_count as f64 / px as f64;
         let max_after = owned.iter().map(|v| v.len()).max().unwrap() as f64;
         let mut uniform = vec![0usize; px];
         for i in 0..n as usize {
-            let x = atoms.pos[i][0] as f64;
+            let x = to_f64(atoms.pos[i][0]);
             let r = (((x - lo) / (hi - lo) * px as f64).floor() as usize).min(px - 1);
             uniform[r] += 1;
         }
@@ -1536,5 +1396,40 @@ mod tests {
         assert!((domain.size[1] - 10.0).abs() < 1e-10);
         assert!((domain.size[2] - 20.0).abs() < 1e-10);
         assert!((domain.volume - 1000.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn wrap_periodic_handles_multi_box_and_sub_ulp() {
+        let (pos, delta) = wrap_periodic(25.5, 0.0, 10.0);
+        assert!((pos - 5.5).abs() < 1e-12);
+        assert_eq!(delta, 2);
+
+        let (pos, delta) = wrap_periodic(-22.5, 0.0, 10.0);
+        assert!((pos - 7.5).abs() < 1e-12);
+        assert_eq!(delta, -3);
+
+        let (pos, delta) = wrap_periodic(-1e-20, 0.0, 10.0);
+        assert!(
+            (0.0..10.0).contains(&pos),
+            "wrapped pos out of range: {pos}"
+        );
+        assert_eq!(delta, 0);
+    }
+
+    #[test]
+    fn rebalance_x_zero_nbins_does_not_panic() {
+        let mut atoms = Atom::new();
+        atoms.push_test_atom(0, [2.0, 0.5, 0.5], 0.1, 1.0);
+        atoms.nlocal = 1;
+        let comm = make_comm([2, 1, 1], [0, 0, 0]);
+        let config = DomainConfig {
+            x_low: 0.0,
+            x_high: 10.0,
+            ..Default::default()
+        };
+        let mut domain = decompose_domain(&config, &comm);
+        rebalance_x(&atoms, &mut domain, &comm, 0);
+        assert!(domain.bounds_changed);
+        assert_eq!(domain.sub_domain_low[0], 0.0);
     }
 }

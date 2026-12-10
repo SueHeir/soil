@@ -1,24 +1,9 @@
-//! MPI and single-process communication: ghost atoms, exchange, and force reduction.
-//!
-//! This module provides:
-//! - [`CommBackend`] trait abstracting MPI or single-process communication
-//! - [`SingleProcessComm`]: no-op backend for serial runs
-//! - [`MpiCommBackend`]: real MPI backend (behind the `mpi_backend` feature)
-//! - [`CommunicationPlugin`]: sets up the processor grid, ghost border
-//!   communication, and reverse force reduction
-//!
-//! # Communication phases (per timestep)
-//!
-//! 1. **Exchange** (MPI only): migrate atoms that left the sub-domain
-//! 2. **Borders**: create ghost copies of near-boundary atoms on neighboring ranks
-//! 3. **Forward comm**: lightweight position/velocity update for existing ghosts
-//! 4. **Reverse comm**: accumulate forces from ghosts back to their owners
+//! MPI and single-process ghost communication, atom migration, and reverse force reduction.
 
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 use serde::{Deserialize, Serialize};
 
-// Re-export comm abstractions from grass_mpi so downstream users see no change.
 pub use grass_mpi::{finalize_mpi, CommBackend, CommResource, SendRecvOp, SingleProcessComm};
 #[cfg(feature = "mpi_backend")]
 pub use grass_mpi::{get_mpi_world, MpiCommBackend};
@@ -54,44 +39,40 @@ pub const EXCHANGE: SystemKey<ExchangeSystem> = SystemKey::new();
 
 // ── CommConfig ──────────────────────────────────────────────────────────────
 
+#[inline]
+fn to_f64(x: impl Into<f64>) -> f64 {
+    x.into()
+}
+
 fn default_one_i32() -> i32 {
     1
 }
 
-/// Precision used for the base position/velocity payload in lightweight
-/// forward ghost communication.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+/// Precision for base position/velocity payloads in forward ghost communication.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ForwardCommPrecision {
-    /// Preserve the historical f64 forward communication path.
+    /// Full `f64` forward payload.
+    #[default]
     F64,
-    /// Round ghost positions/velocities to f32 before forward communication.
+    /// Round base ghost positions and velocities to `f32` before forwarding.
     F32,
 }
 
-impl Default for ForwardCommPrecision {
-    fn default() -> Self {
-        Self::F64
-    }
-}
-
+/// TOML `[comm]` MPI processor grid configuration.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
-/// TOML `[comm]` — MPI processor grid configuration.
 pub struct CommConfig {
-    /// Number of MPI ranks in x dimension.
+    /// Number of MPI ranks in x.
     #[serde(default = "default_one_i32")]
     pub processors_x: i32,
-    /// Number of MPI ranks in y dimension.
+    /// Number of MPI ranks in y.
     #[serde(default = "default_one_i32")]
     pub processors_y: i32,
-    /// Number of MPI ranks in z dimension.
+    /// Number of MPI ranks in z.
     #[serde(default = "default_one_i32")]
     pub processors_z: i32,
     /// Precision for per-step forward ghost position/velocity updates.
-    ///
-    /// Defaults to `f64`. Setting `"f32"` is an explicit numerics experiment:
-    /// reverse force accumulation and extension fields still use f64.
     #[serde(default)]
     pub forward_precision: ForwardCommPrecision,
 }
@@ -109,112 +90,81 @@ impl Default for CommConfig {
 
 // ── CommBuffers ──────────────────────────────────────────────────────────────
 
-/// Per-swap send/recv scratch for the overlapped, round-based ghost comm.
-/// One pair of buffers per swap so the two swaps of a `(dim, need)` round can be
-/// in flight simultaneously (their sends/recvs must not share a buffer). Reused
-/// across timesteps so the hot path never reallocates.
+/// Per-swap send/recv scratch buffers for overlapped ghost communication.
 #[derive(Default)]
 pub struct SwapScratch {
-    /// Send buffer for this swap's outgoing payload.
+    /// Outgoing `f64` payload buffer.
     pub send: Vec<f64>,
-    /// Receive buffer for this swap's incoming payload.
+    /// Incoming `f64` payload buffer.
     pub recv: Vec<f64>,
-    /// f32 base pos/vel send buffer for precision-gated forward comm.
+    /// Outgoing `f32` base pos/vel buffer.
     pub send_f32: Vec<f32>,
-    /// f32 base pos/vel receive buffer for precision-gated forward comm.
+    /// Incoming `f32` base pos/vel buffer.
     pub recv_f32: Vec<f32>,
-    /// Existing grass_mpi point-to-point transport is f64-only; this bridge
-    /// carries already-rounded f32 values across that backend boundary.
+    /// Outgoing `f64` transport bridge for `f32` forward payloads.
     pub send_bridge: Vec<f64>,
-    /// Receive-side bridge for already-rounded f32 base forward payloads.
+    /// Incoming `f64` transport bridge for `f32` forward payloads.
     pub recv_bridge: Vec<f64>,
-    /// f64 extension-field payload used alongside f32 base pos/vel forwarding.
+    /// Outgoing `f64` extension-field buffer alongside `f32` forwarding.
     pub send_extra: Vec<f64>,
-    /// f64 extension-field receive buffer used alongside f32 base forwarding.
+    /// Incoming `f64` extension-field buffer alongside `f32` forwarding.
     pub recv_extra: Vec<f64>,
 }
 
-/// Persistent communication buffers, reused across timesteps to avoid re-allocation.
+/// Persistent communication buffers reused across timesteps.
+#[derive(Default)]
 pub struct CommBuffers {
-    /// Send buffer for the ghost border build (forward path).
+    /// Send buffer for ghost border rebuilds.
     pub border_send_buff: Vec<f64>,
-    /// Per-rank exchange buffers, reused across exchange() calls.
+    /// Per-direction exchange scratch buffers.
     pub exchange_buffs: Vec<Vec<f64>>,
-    /// Persistent receive buffer for the per-step ghost forward/reverse comm.
-    /// Reused across timesteps so the hot path never heap-allocates a recv Vec.
+    /// Receive buffer for per-step ghost communication.
     pub recv_buff: Vec<f64>,
-    /// Persistent send buffer for reverse_send_force (mirrors border_send_buff,
-    /// which is owned by the forward path). Avoids a fresh Vec::new() per step.
+    /// Send buffer for reverse force communication.
     pub reverse_send_buff: Vec<f64>,
-    /// Per-swap scratch for the overlapped forward ghost-position comm.
+    /// Per-swap scratch for forward ghost communication.
     pub forward_scratch: Vec<SwapScratch>,
-    /// Per-swap scratch for the overlapped reverse force comm.
+    /// Per-swap scratch for reverse force communication.
     pub reverse_scratch: Vec<SwapScratch>,
-    /// Persistent receive buffer for the count-first ghost rebuild in `borders`
-    /// (C7): sized to the exact incoming payload and received into via the
-    /// probe-free `_into` path, so a full rebuild never heap-allocates a recv Vec.
+    /// Receive buffer for count-first border and exchange payloads.
     pub border_recv_buff: Vec<f64>,
 }
 
-impl Default for CommBuffers {
-    fn default() -> Self {
-        CommBuffers {
-            border_send_buff: Vec::new(),
-            exchange_buffs: Vec::new(),
-            recv_buff: Vec::new(),
-            reverse_send_buff: Vec::new(),
-            forward_scratch: Vec::new(),
-            reverse_scratch: Vec::new(),
-            border_recv_buff: Vec::new(),
-        }
-    }
-}
-
-// ── SwapData ─────────────────────────────────────────────────────────────────
-
-/// Saved sendlist data for a single border swap, enabling lightweight forward_comm
-/// position updates without full ghost rebuild.
+/// Saved sendlist and metadata for a single border swap.
 pub struct SwapData {
-    /// Local atom indices packed (sent) in this swap.
+    /// Local atom indices packed in this swap.
     pub send_indices: Vec<usize>,
-    /// First ghost index at which received atoms are stored.
+    /// First ghost index where received atoms are stored.
     pub recv_start: usize,
     /// Number of ghosts received in this swap.
     pub recv_count: usize,
-    /// Rank this swap sends to.
+    /// Destination rank.
     pub to_proc: i32,
-    /// Rank this swap receives from.
+    /// Source rank.
     pub from_proc: i32,
-    /// Precomputed periodic position shift (real lattice vector) applied to ghosts.
+    /// Periodic position shift applied to ghosts.
     pub periodic_offset: [f64; 3],
-    /// Lees–Edwards streaming-velocity shift applied to ghosts crossing a sheared face.
+    /// Lees–Edwards streaming-velocity shift applied to ghosts.
     pub vel_offset: [f64; 3],
 }
 
-// ── CommTopology ─────────────────────────────────────────────────────────────
-
-/// Swap directions and counts for ghost communication (replaces MpiCommInternal).
-/// Works for both single-process and MPI.
+/// Neighbor ranks, periodic shifts, and saved sendlists for ghost communication.
 pub struct CommTopology {
-    /// Neighbor rank direction per swap slot (lower/upper) in each dimension.
+    /// Neighbor rank per swap slot (lower/upper) in each dimension (`-1` = none).
     pub swap_directions: [[i32; 3]; 2],
-    /// Periodic position shift applied on each swap slot (lower/upper) per dimension.
+    /// Periodic shift sign per swap slot (lower/upper) in each dimension.
     pub periodic_swap: [[f64; 3]; 2],
-    /// Saved per-swap sendlists, enabling forward_comm without a full ghost rebuild.
+    /// Per-swap sendlists recorded at the last ghost rebuild.
     pub swap_data: Vec<SwapData>,
-    /// Number of swap layers needed per dimension (0 = not yet computed).
+    /// Number of swap layers needed per dimension (`0` = uninitialized).
     pub maxneed: [i32; 3],
 }
 
-/// Run condition: returns true when Newton's third law optimization is enabled.
 fn newton_on(neighbor: Res<Neighbor>) -> bool {
     neighbor.newton
 }
 
-// ── Unified CommunicationPlugin ──────────────────────────────────────────────
-
-/// Plugin that sets up communication infrastructure: processor grid, ghost
-/// borders, exchange (MPI), and reverse force accumulation.
+/// Registers processor-grid setup, ghost communication, exchange, and reverse force reduction.
 pub struct CommunicationPlugin;
 
 impl Plugin for CommunicationPlugin {
@@ -252,22 +202,39 @@ forward_precision = "f64""#,
             maxneed: [0, 0, 0],
         });
 
-        // Validate against the actual backend before legacy scheduler setup.
-        // `App::try_start` returns this error and never advances a step.
-        app.add_fallible_setup_system("validate communication processor grid", |app: &mut App| {
-            let config = app.get_resource_ref::<CommConfig>()
-                .ok_or_else(|| AppError::message("CommunicationPlugin did not register CommConfig"))?;
-            let comm = app.get_resource_ref::<CommResource>()
-                .ok_or_else(|| AppError::message("CommunicationPlugin did not register CommResource"))?;
-            let configured = config.processors_x * config.processors_y * config.processors_z;
-            if configured != comm.size() {
-                return Err(AppError::message(format!(
-                    "[comm] processors {} {} {} multiply to {configured}, but the active communicator has {} ranks",
-                    config.processors_x, config.processors_y, config.processors_z, comm.size()
-                )));
-            }
-            Ok(())
-        }, ScheduleSetupSet::PreSetup);
+        app.add_fallible_setup_system(
+            "validate communication processor grid",
+            |app: &mut App| {
+                let config = app.get_resource_ref::<CommConfig>().ok_or_else(|| {
+                    AppError::message("CommunicationPlugin did not register CommConfig")
+                })?;
+                let comm = app.get_resource_ref::<CommResource>().ok_or_else(|| {
+                    AppError::message("CommunicationPlugin did not register CommResource")
+                })?;
+                if config.processors_x <= 0 || config.processors_y <= 0 || config.processors_z <= 0
+                {
+                    return Err(AppError::message(format!(
+                        "[comm] processor counts must be positive, got {} {} {}",
+                        config.processors_x, config.processors_y, config.processors_z
+                    )));
+                }
+                let configured = config
+                    .processors_x
+                    .checked_mul(config.processors_y)
+                    .and_then(|v| v.checked_mul(config.processors_z));
+                if configured != Some(comm.size()) {
+                    return Err(AppError::message(format!(
+                        "[comm] processors {} {} {} do not match communicator size {}",
+                        config.processors_x,
+                        config.processors_y,
+                        config.processors_z,
+                        comm.size()
+                    )));
+                }
+                Ok(())
+            },
+            ScheduleSetupSet::PreSetup,
+        );
 
         app.add_setup_system(
             comm_read_input.run_if(first_stage_only()),
@@ -323,19 +290,14 @@ pub fn comm_read_input(config: Res<CommConfig>, mut comm: ResMut<CommResource>) 
         config.processors_y,
         config.processors_z,
     ];
-    let mul = config.processors_x * config.processors_y * config.processors_z;
-    if mul != comm.size() {
-        if comm.rank() == 0 {
-            println!(
-                "processors {} {} {} with {} processors does not match {}",
-                config.processors_x,
-                config.processors_y,
-                config.processors_z,
-                mul,
-                comm.size()
-            );
-        }
-        panic!("CommunicationPlugin startup validation was bypassed: processor grid does not match communicator size");
+    let valid_positive =
+        config.processors_x > 0 && config.processors_y > 0 && config.processors_z > 0;
+    let mul = config
+        .processors_x
+        .checked_mul(config.processors_y)
+        .and_then(|v| v.checked_mul(config.processors_z));
+    if !valid_positive || mul != Some(comm.size()) {
+        panic!("processor grid does not match communicator size");
     }
 
     let rank = comm.rank();
@@ -346,7 +308,6 @@ pub fn comm_read_input(config: Res<CommConfig>, mut comm: ResMut<CommResource>) 
     comm.set_processor_grid(decomp, position);
 }
 
-/// Convert a 3D processor grid position to a linear MPI rank.
 fn pos_to_rank(pos: [i32; 3], decomp: [i32; 3]) -> i32 {
     pos[0] * decomp[1] * decomp[2] + pos[1] * decomp[2] + pos[2]
 }
@@ -357,8 +318,10 @@ pub fn comm_setup(comm: Res<CommResource>, mut topo: ResMut<CommTopology>, domai
     let pos = comm.processor_position();
     let periodic = domain.periodic_flags();
 
+    topo.swap_directions = [[-1; 3]; 2];
+    topo.periodic_swap = [[0.0; 3]; 2];
+
     for dim in 0..3 {
-        // Forward neighbor (+1 in this dimension)
         if pos[dim] + 1 < decomp[dim] {
             let mut neighbor_pos = pos;
             neighbor_pos[dim] += 1;
@@ -370,7 +333,6 @@ pub fn comm_setup(comm: Res<CommResource>, mut topo: ResMut<CommTopology>, domai
             topo.periodic_swap[1][dim] = -1.0;
         }
 
-        // Backward neighbor (-1 in this dimension)
         if pos[dim] >= 1 {
             let mut neighbor_pos = pos;
             neighbor_pos[dim] -= 1;
@@ -386,62 +348,62 @@ pub fn comm_setup(comm: Res<CommResource>, mut topo: ResMut<CommTopology>, domai
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-#[allow(clippy::too_many_arguments)]
-fn pack_border_atoms(
-    atoms: &mut Atom,
-    registry: &AtomDataRegistry,
-    neighbor: Option<&Neighbor>,
+struct BorderSwap {
     dim: usize,
     swap: usize,
     change_pos: [f64; 3],
     vel_offset: [f64; 3],
+    scan_end: usize,
+}
+
+fn pack_border_atoms(
+    atoms: &mut Atom,
+    registry: &AtomDataRegistry,
+    neighbor: Option<&Neighbor>,
+    params: &BorderSwap,
     domain: &Domain,
     send_buff: &mut Vec<f64>,
     packed_indices: &mut Vec<usize>,
-    scan_end: usize,
-    ghost_cutoff: f64,
 ) -> i32 {
     let mut count = 0i32;
     packed_indices.clear();
+    let ghost_cutoff = domain.ghost_cutoff;
     let use_fixed_cut = ghost_cutoff > 0.0;
+    let dim = params.dim;
+    let swap = params.swap;
 
     if domain.triclinic {
-        // Triclinic face selection in fractional (lamda) coordinates: the box is a
-        // unit cube, so the gradient/vorticity faces are axis-aligned planes. The
-        // x face (λ0) is sheared, so its lamda thickness is inflated by the tilt to
-        // stay conservative (the real-space force filter removes false positives).
+        // Inflate sheared-face lamda skin by tilt so border selection stays conservative.
         let lo_face = domain.sub_lamda_low[dim];
         let hi_face = domain.sub_lamda_high[dim];
-        let inflate = if dim == 0 {
-            1.0 + domain.tilt[0].abs() / domain.size[1]
-        } else {
-            1.0
+        let inflate = match dim {
+            0 => {
+                1.0 + domain.tilt[0].abs() / domain.size[1] + domain.tilt[1].abs() / domain.size[2]
+            }
+            1 => 1.0 + domain.tilt[2].abs() / domain.size[2],
+            _ => 1.0,
         };
         let cut_l = if use_fixed_cut {
             (ghost_cutoff / domain.size[dim]) * inflate
         } else {
             0.0
         };
-        for i in 0..scan_end {
+        for i in 0..params.scan_end {
             let pr = atoms.pos[i];
-            let lam_dim = domain.x2lamda([pr[0] as f64, pr[1] as f64, pr[2] as f64])[dim];
-            let in_skin = if use_fixed_cut {
-                if swap == 0 {
-                    lam_dim < lo_face + cut_l
-                } else {
-                    lam_dim >= hi_face - cut_l
-                }
+            let lam_dim = domain.x2lamda([to_f64(pr[0]), to_f64(pr[1]), to_f64(pr[2])])[dim];
+            let cut = if use_fixed_cut {
+                cut_l
             } else {
-                let cut = (atoms.cutoff_radius[i] as f64 * 4.0 / domain.size[dim]) * inflate;
-                if swap == 0 {
-                    lam_dim < lo_face + cut
-                } else {
-                    lam_dim >= hi_face - cut
-                }
+                (to_f64(atoms.cutoff_radius[i]) * 4.0 / domain.size[dim]) * inflate
+            };
+            let in_skin = if swap == 0 {
+                lam_dim < lo_face + cut
+            } else {
+                lam_dim >= hi_face - cut
             };
             if in_skin {
                 ParticleStore::new(atoms, registry)
-                    .pack_border(i, change_pos, vel_offset, send_buff)
+                    .pack_border(i, params.change_pos, params.vel_offset, send_buff)
                     .expect("border packing found invalid particle columns");
                 packed_indices.push(i);
                 count += 1;
@@ -450,9 +412,6 @@ fn pack_border_atoms(
         return count;
     }
 
-    // Orthogonal fast path. Hoist everything loop-invariant out of the O(N)
-    // per-swap scan (C1): whether ghost_cutoff is in use and the face threshold
-    // for the fixed-cutoff fast path (the DEM common case).
     let lo_face = domain.sub_domain_low[dim];
     let hi_face = domain.sub_domain_high[dim];
     let fixed_thresh = if swap == 0 {
@@ -470,14 +429,10 @@ fn pack_border_atoms(
                     atoms,
                     registry,
                     neighbor,
-                    dim,
-                    swap,
+                    params,
                     fixed_thresh,
-                    change_pos,
-                    vel_offset,
                     send_buff,
                     packed_indices,
-                    scan_end,
                 )
             {
                 return packed_indices.len() as i32;
@@ -485,18 +440,16 @@ fn pack_border_atoms(
         }
     }
 
-    for i in 0..scan_end {
+    for i in 0..params.scan_end {
         let pos_dim = atoms.pos_component(i, dim);
         let in_skin = if use_fixed_cut {
-            // Fixed ghost_cutoff: compare against the precomputed face threshold.
             if swap == 0 {
                 pos_dim < fixed_thresh
             } else {
                 pos_dim >= fixed_thresh
             }
         } else {
-            // Polydisperse fallback: per-atom skin * 4.0 (DEM default).
-            let cut = atoms.cutoff_radius[i] as f64 * 4.0;
+            let cut = to_f64(atoms.cutoff_radius[i]) * 4.0;
             if swap == 0 {
                 pos_dim < lo_face + cut
             } else {
@@ -505,7 +458,7 @@ fn pack_border_atoms(
         };
         if in_skin {
             ParticleStore::new(atoms, registry)
-                .pack_border(i, change_pos, vel_offset, send_buff)
+                .pack_border(i, params.change_pos, params.vel_offset, send_buff)
                 .expect("border packing found invalid particle columns");
             packed_indices.push(i);
             count += 1;
@@ -514,22 +467,19 @@ fn pack_border_atoms(
     count
 }
 
-#[allow(clippy::too_many_arguments)]
 fn pack_orthogonal_border_bins(
     atoms: &mut Atom,
     registry: &AtomDataRegistry,
     neighbor: &Neighbor,
-    dim: usize,
-    swap: usize,
+    params: &BorderSwap,
     fixed_thresh: f64,
-    change_pos: [f64; 3],
-    vel_offset: [f64; 3],
     send_buff: &mut Vec<f64>,
     packed_indices: &mut Vec<usize>,
-    scan_end: usize,
 ) -> bool {
+    let dim = params.dim;
+    let swap = params.swap;
     let nlocal = atoms.nlocal as usize;
-    if nlocal == 0 || scan_end < nlocal || neighbor.bin_size[dim] <= 0.0 {
+    if nlocal == 0 || params.scan_end < nlocal || neighbor.bin_size[dim] <= 0.0 {
         return false;
     }
 
@@ -552,7 +502,7 @@ fn pack_orthogonal_border_bins(
             };
             if in_skin {
                 ParticleStore::new(atoms, registry)
-                    .pack_border(i, change_pos, vel_offset, send_buff)
+                    .pack_border(i, params.change_pos, params.vel_offset, send_buff)
                     .expect("border packing found invalid particle columns");
                 packed_indices.push(i);
             }
@@ -609,9 +559,8 @@ fn pack_orthogonal_border_bins(
         }
     }
 
-    // Ghosts received in earlier swaps are not part of sorted_local_cell, but they
-    // must still be eligible for multi-hop/corner forwarding.
-    for i in nlocal..scan_end {
+    // Ghosts received in earlier swaps are outside sorted_local_cell but eligible for corner forwarding.
+    for i in nlocal..params.scan_end {
         let pos_dim = atoms.pos_component(i, dim);
         let in_skin = if swap == 0 {
             pos_dim < fixed_thresh
@@ -620,7 +569,7 @@ fn pack_orthogonal_border_bins(
         };
         if in_skin {
             ParticleStore::new(atoms, registry)
-                .pack_border(i, change_pos, vel_offset, send_buff)
+                .pack_border(i, params.change_pos, params.vel_offset, send_buff)
                 .expect("border packing found invalid particle columns");
             packed_indices.push(i);
         }
@@ -630,44 +579,62 @@ fn pack_orthogonal_border_bins(
 }
 
 fn lower_bound_u32(values: &[u32], target: u32) -> usize {
-    let mut lo = 0;
-    let mut hi = values.len();
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if values[mid] < target {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
+    values.partition_point(|&v| v < target)
 }
 
-fn unpack_ghost_atoms(atoms: &mut Atom, registry: &AtomDataRegistry, buf: &[f64], count: usize) {
-    let data = &buf[..buf.len() - 1];
-    ParticleStore::new(atoms, registry)
-        .append_ghost_records(data, count)
-        .expect("ghost exchange payload is malformed");
-}
-
-/// Like [`unpack_ghost_atoms`] but for a payload that does NOT carry a trailing
-/// count element (the count-first C7 path receives the exact payload, with the
-/// atom count delivered separately by a tiny pre-message).
 fn unpack_ghost_payload(atoms: &mut Atom, registry: &AtomDataRegistry, data: &[f64], count: usize) {
     ParticleStore::new(atoms, registry)
         .append_ghost_records(data, count)
         .expect("ghost exchange payload is malformed");
 }
 
-/// Unpack `count` migrated (non-ghost) atoms from a count-first exchange payload
-/// (no trailing count element). Mirrors [`unpack_ghost_payload`] for [`exchange`].
-// Only called from the `mpi_backend`-gated `exchange` fn; gate the definition to
-// match so a no-MPI build doesn't flag it as dead code.
-#[cfg_attr(not(feature = "mpi_backend"), allow(dead_code))]
+#[cfg(any(feature = "mpi_backend", test))]
 fn unpack_exchanged(atoms: &mut Atom, registry: &AtomDataRegistry, data: &[f64], count: usize) {
     ParticleStore::new(atoms, registry)
         .append_migrant_records(data, count)
         .expect("exchange payload is malformed");
+}
+
+/// Count-first 2-message exchange (`[count, payload_len]`, then payload); returns received item count.
+fn exchange_counted_payload(
+    comm: &dyn CommBackend,
+    to_proc: i32,
+    from_proc: i32,
+    send_count: usize,
+    send_buff: &[f64],
+    recv_buff: &mut Vec<f64>,
+) -> usize {
+    if to_proc != -1 && from_proc != -1 {
+        let send_meta = [send_count as f64, send_buff.len() as f64];
+        let mut recv_meta = [0.0f64; 2];
+        comm.sendrecv_f64_into(to_proc, &send_meta, from_proc, &mut recv_meta);
+        recv_buff.resize(recv_meta[1] as usize, 0.0);
+        comm.sendrecv_f64_into(to_proc, send_buff, from_proc, recv_buff);
+        recv_meta[0] as usize
+    } else if to_proc != -1 {
+        let send_meta = [send_count as f64, send_buff.len() as f64];
+        comm.send_f64(to_proc, &send_meta);
+        comm.send_f64(to_proc, send_buff);
+        0
+    } else if from_proc != -1 {
+        let mut recv_meta = [0.0f64; 2];
+        comm.sendrecv_batch_f64_into(&mut [SendRecvOp {
+            dest: -1,
+            send_buf: &[],
+            source: from_proc,
+            recv_buf: &mut recv_meta,
+        }]);
+        recv_buff.resize(recv_meta[1] as usize, 0.0);
+        comm.sendrecv_batch_f64_into(&mut [SendRecvOp {
+            dest: -1,
+            send_buf: &[],
+            source: from_proc,
+            recv_buf: recv_buff,
+        }]);
+        recv_meta[0] as usize
+    } else {
+        0
+    }
 }
 
 // ── Forward comm (lightweight ghost position update) ─────────────────────────
@@ -733,14 +700,8 @@ fn unpack_forward_f32(
     }
 }
 
-/// Append one swap's outgoing ghost pos/vel (+ registry forward fields) to `buf`.
-///
-/// The periodic-image offset is the FIXED value from the last neighbor build
-/// (`swap.periodic_offset`); it must NOT be recomputed from the atom's current
-/// position — between rebuilds an atom can drift across a periodic boundary, and
-/// flipping the offset jerks the ghost a full box length, dropping a real contact
-/// and reintroducing it with deep overlap at the next rebuild (a spurious force
-/// that injects energy — a real Haff-cooling energy-conservation bug).
+// Keep swap.periodic_offset fixed between rebuilds; recomputing it if an atom
+// drifts across PBC would jump the ghost by a full box length and break contacts.
 fn pack_forward_into(
     swap: &SwapData,
     buf: &mut Vec<f64>,
@@ -751,12 +712,12 @@ fn pack_forward_into(
     let voff = swap.vel_offset;
     for &idx in &swap.send_indices {
         let base = [
-            atoms.pos[idx][0] as f64 + offset[0],
-            atoms.pos[idx][1] as f64 + offset[1],
-            atoms.pos[idx][2] as f64 + offset[2],
-            atoms.vel[idx][0] as f64 + voff[0],
-            atoms.vel[idx][1] as f64 + voff[1],
-            atoms.vel[idx][2] as f64 + voff[2],
+            to_f64(atoms.pos[idx][0]) + offset[0],
+            to_f64(atoms.pos[idx][1]) + offset[1],
+            to_f64(atoms.pos[idx][2]) + offset[2],
+            to_f64(atoms.vel[idx][0]) + voff[0],
+            to_f64(atoms.vel[idx][1]) + voff[1],
+            to_f64(atoms.vel[idx][2]) + voff[2],
         ];
         buf.extend_from_slice(&base);
         registry.pack_forward_all(idx, buf);
@@ -767,12 +728,12 @@ fn pack_forward_base_f32_into(swap: &SwapData, buf: &mut Vec<f32>, atoms: &Atom)
     let offset = swap.periodic_offset;
     let voff = swap.vel_offset;
     for &idx in &swap.send_indices {
-        buf.push((atoms.pos[idx][0] as f64 + offset[0]) as f32);
-        buf.push((atoms.pos[idx][1] as f64 + offset[1]) as f32);
-        buf.push((atoms.pos[idx][2] as f64 + offset[2]) as f32);
-        buf.push((atoms.vel[idx][0] as f64 + voff[0]) as f32);
-        buf.push((atoms.vel[idx][1] as f64 + voff[1]) as f32);
-        buf.push((atoms.vel[idx][2] as f64 + voff[2]) as f32);
+        buf.push((to_f64(atoms.pos[idx][0]) + offset[0]) as f32);
+        buf.push((to_f64(atoms.pos[idx][1]) + offset[1]) as f32);
+        buf.push((to_f64(atoms.pos[idx][2]) + offset[2]) as f32);
+        buf.push((to_f64(atoms.vel[idx][0]) + voff[0]) as f32);
+        buf.push((to_f64(atoms.vel[idx][1]) + voff[1]) as f32);
+        buf.push((to_f64(atoms.vel[idx][2]) + voff[2]) as f32);
     }
 }
 
@@ -782,11 +743,6 @@ fn pack_forward_extra_into(swap: &SwapData, buf: &mut Vec<f64>, registry: &AtomD
     }
 }
 
-/// Pack one swap's outgoing ghost data into `scratch.send`. If the swap is a
-/// self-send (single-process / periodic-to-self), unpack it locally and return
-/// `None`. Otherwise size `scratch.recv` and return a [`SendRecvOp`] for the
-/// batch comm to complete. The returned op borrows `scratch`, so the caller must
-/// finish the batch (and any unpack) before reusing it.
 fn forward_prepare_swap<'s>(
     swap: &SwapData,
     scratch: &'s mut SwapScratch,
@@ -796,14 +752,12 @@ fn forward_prepare_swap<'s>(
     stride: usize,
     extra: usize,
 ) -> Option<SendRecvOp<'s>> {
-    // Pack positions and velocities (6 f64s per atom) + registry forward fields
     let buf = &mut scratch.send;
     buf.clear();
     buf.reserve(swap.send_indices.len() * stride);
     pack_forward_into(swap, buf, atoms, registry);
 
     if swap.to_proc == rank {
-        // Self-send: copy directly into ghost data, no MPI.
         unpack_forward(
             &scratch.send,
             atoms,
@@ -815,7 +769,6 @@ fn forward_prepare_swap<'s>(
         return None;
     }
 
-    // MPI op. `-1` on either side disables that half (non-periodic boundary).
     let source = swap.from_proc;
     let recv_len = if source != -1 {
         swap.recv_count * stride
@@ -1007,12 +960,7 @@ fn forward_comm_f32(
     }
 }
 
-/// C5: can a round's two swaps be aggregated into a single sendrecv? True when
-/// both involve the SAME neighbour rank in both directions — the `decomp == 2`
-/// periodic case, where the `+` and `−` swaps in a dimension both wrap to the one
-/// neighbour. Requires all four endpoints to be a real, non-self rank, which rules
-/// out self-sends (forward-self `to_proc==rank`, reverse-self `from_proc==rank`)
-/// and non-periodic edges (`-1`). Used by both forward and reverse comm.
+// True when both swaps of a round target the same non-self neighbor (periodic 2-rank case).
 fn round_aggregatable(lo: &SwapData, hi: &SwapData, rank: i32) -> bool {
     lo.to_proc != rank
         && lo.from_proc != rank
@@ -1022,15 +970,7 @@ fn round_aggregatable(lo: &SwapData, hi: &SwapData, rank: i32) -> bool {
         && lo.from_proc == hi.from_proc
 }
 
-/// Forward ghost position/velocity update, overlapping the two swaps of each
-/// `(dim, need)` round via a single batched non-blocking sendrecv.
-///
-/// Swaps are processed in rounds of two (the lo/hi pair recorded consecutively
-/// by `borders`). The two swaps in a round are independent — disjoint receive
-/// regions, send-lists fixed at the last rebuild — so their messages are posted
-/// together and their latencies overlap. Rounds stay ordered: a later round can
-/// forward corner ghosts that an earlier round's receive just filled (multi-hop),
-/// so each round's batch completes before the next begins.
+// Rounds stay ordered for multi-hop corner forwarding; the two swaps within a round overlap.
 fn forward_comm(
     atoms: &mut Atom,
     registry: &AtomDataRegistry,
@@ -1050,9 +990,6 @@ fn forward_comm(
     while r < swaps.len() {
         let end = (r + 2).min(swaps.len());
 
-        // C5: aggregate the round's two same-neighbour swaps into one sendrecv.
-        // Forward stride is fixed, so the combined receive — [lo | hi], in the
-        // sender's swap order, which both ranks share — splits at lo.recv_count.
         if end == r + 2 && round_aggregatable(&swaps[r], &swaps[r + 1], rank) {
             let lo = &swaps[r];
             let hi = &swaps[r + 1];
@@ -1090,8 +1027,6 @@ fn forward_comm(
             continue;
         }
 
-        // `jobs` records which swaps in this round did an MPI receive that still
-        // needs unpacking after the batch completes (self-sends already unpacked).
         let mut jobs: [usize; 2] = [0, 0];
         let mut njobs = 0;
         {
@@ -1123,9 +1058,8 @@ fn forward_comm(
             if !ops.is_empty() {
                 comm.sendrecv_batch_f64_into(&mut ops);
             }
-        } // `ops` dropped: pool borrows released, recv data now resident in pool.
+        }
 
-        // Unpack the receives (send-only swaps have from_proc == -1, nothing to do).
         for &j in &jobs[..njobs] {
             let swap = &swaps[j];
             if swap.from_proc != -1 {
@@ -1143,13 +1077,7 @@ fn forward_comm(
     }
 }
 
-// ── Unified borders ──────────────────────────────────────────────────────────
-
-/// Lightweight ghost position update: forward-comm only (no full rebuild).
-///
-/// Gated by `run_if(in_state(CommState::CommunicateOnly))`. Ghost periodic
-/// offsets are the fixed values recorded at the last rebuild (see `forward_comm`),
-/// so positions stay correct even when atoms cross PBC boundaries between rebuilds.
+/// Update ghost positions and velocities from saved border sendlists without a full rebuild.
 pub fn forward_comm_borders(
     comm: Res<CommResource>,
     config: Res<CommConfig>,
@@ -1170,19 +1098,9 @@ pub fn forward_comm_borders(
     debug_assert_particle_invariant(&atoms, &registry, "forward ghost communication (exit)");
 }
 
-/// Forward ghost comm that runs `overlap(atoms)` *while the first round's swaps are
-/// in flight* — roadmap step 4's interior/boundary overlap. The caller passes a
-/// closure computing interior forces (pairs that need no ghosts); it executes
-/// during the MPI latency of the first ghost exchange, after which the remaining
-/// rounds complete and the caller runs the boundary pass on the freshly-landed
-/// ghosts. The result is bit-identical to `forward_comm` + a single-pass force
-/// (the interior/boundary split is exact — see `dirt_granular`'s
-/// `interior_boundary_split_matches_single_pass`).
+/// Run forward ghost communication while executing `overlap(atoms)` during the first MPI round.
 ///
-/// Unlike [`forward_comm`] this never takes the aggregated single-`sendrecv`
-/// shortcut: every round uses the overlap-capable batch primitive so the closure
-/// truly overlaps. If there are no MPI swaps (single process, or all self-sends)
-/// the closure still runs — interior == all when there are no ghosts.
+/// Always invokes `overlap` exactly once, even when no MPI swaps are posted.
 pub fn forward_comm_overlap(
     atoms: &mut Atom,
     registry: &AtomDataRegistry,
@@ -1235,10 +1153,6 @@ pub fn forward_comm_overlap(
                 if overlap_done {
                     comm.sendrecv_batch_f64_into(&mut ops);
                 } else {
-                    // `ops` borrow `pool` scratch; `overlap` reborrows `atoms`
-                    // (the pack already copied positions into the send buffers, so
-                    // `atoms` is free here). Disjoint — the closure mutates forces
-                    // while the swaps fly.
                     let mut wrapped = || overlap(atoms);
                     comm.sendrecv_batch_overlap_f64_into(&mut ops, &mut wrapped);
                     overlap_done = true;
@@ -1261,16 +1175,12 @@ pub fn forward_comm_overlap(
         r = end;
     }
 
-    // Single-process or all-self-send: no batch ran, so the interior work — which
-    // is the entire force when there are no ghosts — still has to execute.
     if !overlap_done {
         overlap(atoms);
     }
 }
 
-/// Build ghost atoms by scanning near-boundary locals and sending them to neighbors.
-///
-/// Gated by `run_if(in_state(CommState::FullRebuild))`.
+/// Rebuild ghost atoms by packing near-boundary atoms and exchanging them with neighbors.
 pub fn borders(
     comm: Res<CommResource>,
     mut topo: ResMut<CommTopology>,
@@ -1284,17 +1194,10 @@ pub fn borders(
     let mut send_buff = std::mem::take(&mut buffers.border_send_buff);
     let mut recv_buff = std::mem::take(&mut buffers.border_recv_buff);
 
-    // Full ghost rebuild: remove old ghosts and derive the ownership counters
-    // through the facade before appending a new ghost suffix.
     ParticleStore::new(&mut atoms, &registry)
         .begin_ghost_rebuild()
         .expect("borders found misaligned particle columns");
 
-    // `natoms` (global count) is reporting-only — nothing in the neighbor/force/
-    // exchange/integrator path reads it. It's refreshed by `print_thermo` (which
-    // already runs a collective on its cadence), so we no longer pay an all_reduce
-    // collective here on every ghost rebuild.
-    // Compute maxneed on first full rebuild (ghost_cutoff is set by neighbor_setup)
     if topo.maxneed == [0, 0, 0] {
         let decomp = comm.processor_decomposition();
         for (dim, (&dec, &sub_len)) in decomp.iter().zip(domain.sub_length.iter()).enumerate() {
@@ -1317,12 +1220,7 @@ pub fn borders(
         }
     }
 
-    // Refill sendlists in place across rebuilds: walk existing SwapData entries
-    // (reusing their `send_indices` allocations) instead of clear() + push, which
-    // would free and re-grow ~6 Vecs every rebuild. The number of swaps is stable
-    // after the first rebuild (maxneed is constant), so this is allocation-free.
     let mut swap_idx = 0usize;
-
     let rank = comm.rank();
     let mut scan_end = atoms.nlocal as usize;
 
@@ -1332,14 +1230,9 @@ pub fn borders(
             for swap in 0..2 {
                 let to_proc = topo.swap_directions[swap][dim];
                 let from_proc = topo.swap_directions[(swap + 1) % 2][dim];
-                let periodic_offset = topo.periodic_swap[swap][dim];
+                let po = topo.periodic_swap[swap][dim];
                 send_buff.clear();
 
-                // Periodic image shift = ±(the box edge vector for this dimension).
-                // For an orthogonal box this is axis-aligned (= ±L along `dim`); for a
-                // triclinic box the y/z edges carry the tilt (e.g. b = (xy, Ly, 0)), so
-                // a y-swap ghost is shifted in x by the tilt automatically.
-                let po = periodic_offset;
                 let pbc_shift = match dim {
                     0 => [po * domain.size[0], 0.0, 0.0],
                     1 => [po * domain.tilt[0], po * domain.size[1], 0.0],
@@ -1349,8 +1242,6 @@ pub fn borders(
                         po * domain.size[2],
                     ],
                 };
-                // Lees–Edwards streaming-velocity shift on ghosts that wrap across the
-                // moving (sheared) y face. Zero for an orthogonal box (boundary_vel = 0).
                 let vel_shift = if dim == 1 {
                     [
                         po * domain.boundary_vel[0],
@@ -1361,8 +1252,6 @@ pub fn borders(
                     [0.0; 3]
                 };
 
-                // Get-or-create this swap's persistent entry, and borrow its
-                // send_indices buffer (capacity retained across rebuilds).
                 if swap_idx == topo.swap_data.len() {
                     topo.swap_data.push(SwapData {
                         send_indices: Vec::new(),
@@ -1376,88 +1265,43 @@ pub fn borders(
                 }
                 let mut packed_indices = std::mem::take(&mut topo.swap_data[swap_idx].send_indices);
 
+                let params = BorderSwap {
+                    dim,
+                    swap,
+                    change_pos: pbc_shift,
+                    vel_offset: vel_shift,
+                    scan_end: dim_scan_end,
+                };
                 let count = pack_border_atoms(
                     &mut atoms,
                     &registry,
                     neighbor.as_deref(),
-                    dim,
-                    swap,
-                    pbc_shift,
-                    vel_shift,
+                    &params,
                     &domain,
                     &mut send_buff,
                     &mut packed_indices,
-                    dim_scan_end,
-                    domain.ghost_cutoff,
                 );
-                let swap_recv_start;
-                let swap_recv_count;
-
-                if to_proc == rank {
-                    // Self-send (single-process periodic): unpack locally
-                    send_buff.push(count as f64);
-                    swap_recv_start = atoms.len();
-                    swap_recv_count = count as usize;
-                    unpack_ghost_atoms(&mut atoms, &registry, &send_buff, count as usize);
-                } else if to_proc != -1 && from_proc != -1 {
-                    // C7 count-first: exchange (atom_count, payload_len) in one tiny
-                    // fixed-size message, then receive the exact payload into a
-                    // persistent buffer — no MPI_Probe, no per-call heap alloc. The
-                    // payload length is sent explicitly (not derived from a per-atom
-                    // stride) because registry fields (e.g. tangential contact history)
-                    // are variable-length per atom. Both ranks always take this path,
-                    // so the paired sendrecv is symmetric.
-                    let send_meta = [count as f64, send_buff.len() as f64];
-                    let mut recv_meta = [0.0f64; 2];
-                    comm.sendrecv_f64_into(to_proc, &send_meta, from_proc, &mut recv_meta);
-                    let recv_count = recv_meta[0] as usize;
-                    let recv_len = recv_meta[1] as usize;
-                    recv_buff.resize(recv_len, 0.0);
-                    comm.sendrecv_f64_into(to_proc, &send_buff, from_proc, &mut recv_buff);
-                    swap_recv_start = atoms.len();
-                    swap_recv_count = recv_count;
-                    unpack_ghost_payload(&mut atoms, &registry, &recv_buff, recv_count);
-                } else if to_proc != -1 {
-                    // Send only (non-periodic boundary, no neighbor to receive from).
-                    // Same 2-message (meta, payload) protocol as the symmetric path so
-                    // a count-first peer on the other side matches; otherwise a
-                    // symmetric rank would deadlock against this edge rank.
-                    let send_meta = [count as f64, send_buff.len() as f64];
-                    comm.send_f64(to_proc, &send_meta);
-                    comm.send_f64(to_proc, &send_buff);
-                    swap_recv_start = atoms.len();
-                    swap_recv_count = 0;
-                } else if from_proc != -1 {
-                    // Receive only — matching 2-message protocol (meta then payload),
-                    // probe-free into persistent buffers. A recv-only batch op
-                    // (dest = -1) posts a single Irecv into a caller-sized buffer,
-                    // so there is no MPI_Probe and no per-call heap allocation: the
-                    // recv-side analog of the symmetric sendrecv_f64_into path above.
-                    let mut recv_meta = [0.0f64; 2];
-                    comm.sendrecv_batch_f64_into(&mut [SendRecvOp {
-                        dest: -1,
-                        send_buf: &[],
-                        source: from_proc,
-                        recv_buf: &mut recv_meta,
-                    }]);
-                    let recv_count = recv_meta[0] as usize;
-                    recv_buff.resize(recv_meta[1] as usize, 0.0);
-                    comm.sendrecv_batch_f64_into(&mut [SendRecvOp {
-                        dest: -1,
-                        send_buf: &[],
-                        source: from_proc,
-                        recv_buf: &mut recv_buff,
-                    }]);
-                    swap_recv_start = atoms.len();
-                    swap_recv_count = recv_count;
-                    unpack_ghost_payload(&mut atoms, &registry, &recv_buff, recv_count);
+                let swap_recv_start = atoms.len();
+                let swap_recv_count = if to_proc == rank {
+                    unpack_ghost_payload(&mut atoms, &registry, &send_buff, count as usize);
+                    count as usize
                 } else {
-                    swap_recv_start = atoms.len();
-                    swap_recv_count = 0;
-                }
+                    let recv_count = exchange_counted_payload(
+                        &**comm,
+                        to_proc,
+                        from_proc,
+                        count as usize,
+                        &send_buff,
+                        &mut recv_buff,
+                    );
+                    if from_proc != -1 {
+                        unpack_ghost_payload(&mut atoms, &registry, &recv_buff, recv_count);
+                    }
+                    recv_count
+                };
 
                 let entry = &mut topo.swap_data[swap_idx];
-                entry.send_indices = packed_indices; // give the buffer back (capacity kept)
+                entry.send_indices = packed_indices;
                 entry.recv_start = swap_recv_start;
                 entry.recv_count = swap_recv_count;
                 entry.to_proc = to_proc;
@@ -1469,8 +1313,6 @@ pub fn borders(
             scan_end = atoms.nlocal as usize + atoms.nghost as usize;
         }
     }
-    // Drop any stale entries from a prior rebuild that produced more swaps
-    // (only possible if maxneed shrank, which it cannot after the first rebuild).
     topo.swap_data.truncate(swap_idx);
 
     buffers.border_send_buff = send_buff;
@@ -1478,11 +1320,6 @@ pub fn borders(
     debug_assert_particle_invariant(&atoms, &registry, "ghost rebuild (exit)");
 }
 
-// ── Unified reverse send force ────────────────────────────────────────────────
-
-/// Accumulate ghost forces from owner atoms received back into local force, for
-/// one swap's MPI receive. The k-th returned force belongs to `swap.send_indices[k]`
-/// (the same stable ghost→origin mapping `forward_comm` relies on).
 fn reverse_accumulate(
     swap: &SwapData,
     recv: &[f64],
@@ -1490,9 +1327,8 @@ fn reverse_accumulate(
     registry: &AtomDataRegistry,
     per_atom: usize,
 ) {
-    for k in 0..swap.send_indices.len() {
+    for (k, &origin) in swap.send_indices.iter().enumerate() {
         let base = k * per_atom;
-        let origin = swap.send_indices[k];
         atoms.force[origin][0] += recv[base] as Accum;
         atoms.force[origin][1] += recv[base + 1] as Accum;
         atoms.force[origin][2] += recv[base + 2] as Accum;
@@ -1502,12 +1338,6 @@ fn reverse_accumulate(
     }
 }
 
-/// Pack one swap's ghost forces into `scratch.send`. If the swap is a self-send,
-/// accumulate locally and return `None`. Otherwise size `scratch.recv` and return
-/// a [`SendRecvOp`] (note: send/recv directions are *reversed* vs forward comm —
-/// forces flow back from `from_proc` toward `to_proc`).
-/// Append one swap's ghost forces (+ registry reverse fields) to `buf`, in
-/// ghost-index order over the swap's received-ghost region.
 fn pack_reverse_into(
     swap: &SwapData,
     buf: &mut Vec<f64>,
@@ -1520,9 +1350,9 @@ fn pack_reverse_into(
             "reverse_send_force: atom {} is not ghost",
             i
         );
-        buf.push(atoms.force[i][0] as f64);
-        buf.push(atoms.force[i][1] as f64);
-        buf.push(atoms.force[i][2] as f64);
+        buf.push(to_f64(atoms.force[i][0]));
+        buf.push(to_f64(atoms.force[i][1]));
+        buf.push(to_f64(atoms.force[i][2]));
         registry.pack_reverse_all(i, buf);
     }
 }
@@ -1535,22 +1365,18 @@ fn reverse_prepare_swap<'s>(
     rank: i32,
     per_atom: usize,
 ) -> Option<SendRecvOp<'s>> {
-    // Pack force (+ registry reverse fields) per ghost atom, in ghost-index order.
     let buf = &mut scratch.send;
     buf.clear();
     buf.reserve(swap.recv_count * per_atom);
     pack_reverse_into(swap, buf, atoms, registry);
 
     if swap.from_proc == rank {
-        // Self-send: apply forces locally. recv_count == send_indices.len() here.
         let send = std::mem::take(&mut scratch.send);
         reverse_accumulate(swap, &send, atoms, registry, per_atom);
         scratch.send = send;
         return None;
     }
 
-    // MPI: we receive forces for exactly the atoms we sent to `to_proc`
-    // (swap.send_indices), in order. `-1` disables the corresponding half.
     let source = swap.to_proc;
     let recv_len = if source != -1 {
         swap.send_indices.len() * per_atom
@@ -1566,13 +1392,7 @@ fn reverse_prepare_swap<'s>(
     })
 }
 
-/// Accumulate ghost forces back onto their owner atoms.
-///
-/// Mirror of `forward_comm`: swaps are processed in `(dim, need)` rounds of two,
-/// overlapping the two swaps' messages via one batched non-blocking sendrecv.
-/// Rounds are visited in **reverse** order (last dimension first) so an
-/// intermediate rank accumulates a multi-hop ghost's force before forwarding it
-/// further back. The two swaps within a round are independent.
+/// Accumulate ghost forces back onto their owner atoms in reverse swap order.
 pub fn reverse_send_force(
     comm: Res<CommResource>,
     topo: Res<CommTopology>,
@@ -1593,14 +1413,6 @@ fn reverse_send_force_impl(
     pool: &mut Vec<SwapScratch>,
 ) {
     let rank = comm.rank();
-
-    // Per-atom stride: force×3 + registry reverse fields. The owner of each
-    // returned force is *not* transmitted: ghosts were built from `swap.send_indices`
-    // in order (see `borders`), and that mapping is stable across the
-    // CommunicateOnly steps between rebuilds (the same invariant `forward_comm`
-    // relies on every step). So the k-th returned force belongs to
-    // `swap.send_indices[k]` — verified empirically to always equal the formerly
-    // transmitted `origin_index`. Dropping `tag`+`origin_index` saves 2 f64/atom.
     let per_atom = 3 + registry.reverse_comm_size();
 
     let swaps = &topo.swap_data;
@@ -1608,14 +1420,11 @@ fn reverse_send_force_impl(
         pool.resize_with(swaps.len(), SwapScratch::default);
     }
 
-    // Iterate rounds from the last back to the first (mirrors borders() in reverse).
+    // Visit rounds in reverse so intermediate ranks accumulate multi-hop ghost forces first.
     let mut end = swaps.len();
     while end > 0 {
         let start = end.saturating_sub(2);
 
-        // C5: aggregate the round's two same-neighbour swaps into one sendrecv
-        // (mirror of forward_comm). Send [lo | hi] ghost forces to from_proc,
-        // receive [lo | hi] owner forces from to_proc, split at lo's owned count.
         if start + 2 == end && round_aggregatable(&swaps[start], &swaps[start + 1], rank) {
             let lo = &swaps[start];
             let hi = &swaps[start + 1];
@@ -1668,9 +1477,8 @@ fn reverse_send_force_impl(
             if !ops.is_empty() {
                 comm.sendrecv_batch_f64_into(&mut ops);
             }
-        } // `ops` dropped: pool borrows released, recv data now resident in pool.
+        }
 
-        // Accumulate received forces (send-only swaps have to_proc == -1, nothing to do).
         for &j in &jobs[..njobs] {
             let swap = &swaps[j];
             if swap.to_proc != -1 {
@@ -1681,21 +1489,26 @@ fn reverse_send_force_impl(
     }
 }
 
-// ── Exchange (MPI only) ──────────────────────────────────────────────────────
-
+#[cfg(any(feature = "mpi_backend", test))]
 fn exchange_same_neighbor(
     comm: &dyn CommBackend,
     peer: i32,
     atoms: &mut Atom,
     registry: &AtomDataRegistry,
-    lo_buf: &[f64],
-    lo_count: f64,
-    hi_buf: &[f64],
-    hi_count: f64,
-    aggregate: &mut Vec<f64>,
-    recv_buff: &mut Vec<f64>,
+    lo: (&[f64], usize),
+    hi: (&[f64], usize),
+    scratch: (&mut Vec<f64>, &mut Vec<f64>),
 ) {
-    let send_meta = [lo_count, lo_buf.len() as f64, hi_count, hi_buf.len() as f64];
+    let (lo_buf, lo_count) = lo;
+    let (hi_buf, hi_count) = hi;
+    let (aggregate, recv_buff) = scratch;
+
+    let send_meta = [
+        lo_count as f64,
+        lo_buf.len() as f64,
+        hi_count as f64,
+        hi_buf.len() as f64,
+    ];
     let mut recv_meta = [0.0f64; 4];
     comm.sendrecv_f64_into(peer, &send_meta, peer, &mut recv_meta);
 
@@ -1723,11 +1536,9 @@ fn exchange_same_neighbor(
 }
 
 #[cfg(feature = "mpi_backend")]
-/// Exchange (migrate) atoms that have crossed a sub-domain boundary to their new
-/// owning rank. Runs at `Exchange` on full-rebuild steps, before the ghost
-/// halo and neighbor list are rebuilt. One send/recv hop per dimension moves each
-/// atom to the correct neighbor; each migrated atom carries its full base fields
-/// plus every [`AtomData`](crate::AtomData) extension column.
+/// Migrate local atoms that crossed a sub-domain boundary to their new owning rank.
+///
+/// Panics if any atom remains outside this rank's sub-domain after one hop per dimension.
 pub fn exchange(
     comm: Res<CommResource>,
     topo: Res<CommTopology>,
@@ -1739,51 +1550,25 @@ pub fn exchange(
     debug_assert_particle_invariant(&atoms, &registry, "particle exchange (entry)");
     let decomp = comm.processor_decomposition();
 
-    // Reuse persistent exchange buffers: lo, hi, and a same-neighbor aggregate
-    // payload scratch for the periodic two-rank case.
     let mut atoms_buff = std::mem::take(&mut buffers.exchange_buffs);
     atoms_buff.resize_with(3, Vec::new);
-    // Reuse the border recv scratch (exchange runs before borders on a rebuild, so
-    // they never overlap) for the probe-free count-first receive.
     let mut recv_buff = std::mem::take(&mut buffers.border_recv_buff);
 
-    // Per-dimension exchange: atoms migrating in dim 0 are sent first,
-    // received atoms may continue migrating in dims 1, 2.
     for dim in 0..3usize {
         if decomp[dim] == 1 {
-            continue; // No exchange needed in this dimension (PBC handled elsewhere)
+            continue;
         }
 
-        let lo_proc = topo.swap_directions[0][dim]; // neighbor in -dim direction
-        let hi_proc = topo.swap_directions[1][dim]; // neighbor in +dim direction
+        let lo_proc = topo.swap_directions[0][dim];
+        let hi_proc = topo.swap_directions[1][dim];
 
-        atoms_buff[0].clear(); // lo send buffer
-        atoms_buff[1].clear(); // hi send buffer
-        let mut lo_count = 0.0f64;
-        let mut hi_count = 0.0f64;
+        atoms_buff[0].clear();
+        atoms_buff[1].clear();
+        let mut lo_count = 0usize;
+        let mut hi_count = 0usize;
 
-        // Periodic-wrap-aware classification (keeps exchange single-hop):
-        //
-        // `pbc` runs before exchange and wraps every atom into the GLOBAL box.
-        // An atom that physically left the low-edge rank's subdomain (pos < 0)
-        // is wrapped to pos ≈ box_high, which is numerically `>= sub_domain_high`
-        // and would naively be sent to the +dim (hi) neighbor — the WRONG
-        // direction. Its true owner is the periodic lo neighbor (the rank at the
-        // far high edge). With ≥3 ranks in a periodic dim those are different
-        // ranks, so the raw comparison mis-routes the atom and a single hop
-        // never reaches the owner (the original ≥3-proc SIGSEGV).
-        //
-        // Fix: classify by the periodic minimum-image displacement from the
-        // subdomain faces. A wrapped atom near box_high then has a small NEGATIVE
-        // min-image displacement from the low face → correctly routed lo; a
-        // genuine forward migrant just past sub_high keeps a small positive
-        // displacement → routed hi. A single lo/hi swap per dim still suffices
-        // because each atom moves at most one subdomain per step.
+        // Classify by periodic minimum-image displacement so PBC-wrapped edge migrants route lo/hi correctly.
         let periodic = domain.periodic_flags()[dim];
-        // For a triclinic box, classify ownership in fractional (lamda) coordinates
-        // where the box is a unit cube (period 1) and subdomain faces are the
-        // uniform lamda bounds — so the orthogonal single-hop-per-dim logic holds
-        // even under shear, including simultaneous x+y decomposition.
         let triclinic = domain.triclinic;
         let box_size = if triclinic { 1.0 } else { domain.size[dim] };
         let half = 0.5 * box_size;
@@ -1806,10 +1591,9 @@ pub fn exchange(
             }
         };
 
-        // Scan local atoms: pack those outside subdomain in this dimension
-        for i in (0..atoms.len()).rev() {
+        for i in (0..atoms.nlocal as usize).rev() {
             let pr = atoms.pos[i];
-            let pf = [pr[0] as f64, pr[1] as f64, pr[2] as f64];
+            let pf = [to_f64(pr[0]), to_f64(pr[1]), to_f64(pr[2])];
             let coord = if triclinic {
                 domain.x2lamda(pf)[dim]
             } else {
@@ -1818,7 +1602,7 @@ pub fn exchange(
             let disp_lo = min_image(coord - sub_lo);
             let disp_hi = min_image(coord - sub_hi);
             if disp_lo < 0.0 {
-                lo_count += 1.0;
+                lo_count += 1;
                 ParticleStore::new(&mut atoms, &registry)
                     .pack_migrant(i, &mut atoms_buff[0])
                     .expect("exchange found invalid particle columns");
@@ -1826,7 +1610,7 @@ pub fn exchange(
                     .swap_remove(i)
                     .expect("exchange found an invalid local particle index");
             } else if disp_hi >= 0.0 {
-                hi_count += 1.0;
+                hi_count += 1;
                 ParticleStore::new(&mut atoms, &registry)
                     .pack_migrant(i, &mut atoms_buff[1])
                     .expect("exchange found invalid particle columns");
@@ -1836,15 +1620,6 @@ pub fn exchange(
             }
         }
 
-        // C7 count-first exchange. Both directions use the same 2-message
-        // (meta=[atom_count, payload_len], then payload) protocol on every branch —
-        // symmetric, send-only and recv-only — so neighbours always agree and the
-        // probe-free `_into` receive can size its buffer exactly. The explicit
-        // payload length (not a per-atom stride) handles variable-length registry
-        // data (e.g. tangential contact history).
-
-        // Periodic two-rank decompositions have the same neighbor on both
-        // faces. Send [lo | hi] in one meta/payload pair instead of two pairs.
         if lo_proc != -1 && lo_proc == hi_proc {
             let (lo_hi, aggregate) = atoms_buff.split_at_mut(2);
             exchange_same_neighbor(
@@ -1852,99 +1627,47 @@ pub fn exchange(
                 lo_proc,
                 &mut atoms,
                 &registry,
-                &lo_hi[0],
-                lo_count,
-                &lo_hi[1],
-                hi_count,
-                &mut aggregate[0],
-                &mut recv_buff,
+                (&lo_hi[0], lo_count),
+                (&lo_hi[1], hi_count),
+                (&mut aggregate[0], &mut recv_buff),
             );
             continue;
         }
 
-        // Send lo, receive from hi
-        if lo_proc != -1 && hi_proc != -1 {
-            let send_meta = [lo_count, atoms_buff[0].len() as f64];
-            let mut recv_meta = [0.0f64; 2];
-            comm.sendrecv_f64_into(lo_proc, &send_meta, hi_proc, &mut recv_meta);
-            recv_buff.resize(recv_meta[1] as usize, 0.0);
-            comm.sendrecv_f64_into(lo_proc, &atoms_buff[0], hi_proc, &mut recv_buff);
-            unpack_exchanged(&mut atoms, &registry, &recv_buff, recv_meta[0] as usize);
-        } else if lo_proc != -1 {
-            let send_meta = [lo_count, atoms_buff[0].len() as f64];
-            comm.send_f64(lo_proc, &send_meta);
-            comm.send_f64(lo_proc, &atoms_buff[0]);
-        } else if hi_proc != -1 {
-            // Receive only — probe-free into persistent buffers via a recv-only
-            // batch op (dest = -1): one Irecv, no MPI_Probe, no per-call heap Vec.
-            let mut recv_meta = [0.0f64; 2];
-            comm.sendrecv_batch_f64_into(&mut [SendRecvOp {
-                dest: -1,
-                send_buf: &[],
-                source: hi_proc,
-                recv_buf: &mut recv_meta,
-            }]);
-            recv_buff.resize(recv_meta[1] as usize, 0.0);
-            comm.sendrecv_batch_f64_into(&mut [SendRecvOp {
-                dest: -1,
-                send_buf: &[],
-                source: hi_proc,
-                recv_buf: &mut recv_buff,
-            }]);
-            unpack_exchanged(&mut atoms, &registry, &recv_buff, recv_meta[0] as usize);
+        let recv_hi_count = exchange_counted_payload(
+            &**comm,
+            lo_proc,
+            hi_proc,
+            lo_count,
+            &atoms_buff[0],
+            &mut recv_buff,
+        );
+        if hi_proc != -1 {
+            unpack_exchanged(&mut atoms, &registry, &recv_buff, recv_hi_count);
         }
 
-        // Send hi, receive from lo
-        if hi_proc != -1 && lo_proc != -1 {
-            let send_meta = [hi_count, atoms_buff[1].len() as f64];
-            let mut recv_meta = [0.0f64; 2];
-            comm.sendrecv_f64_into(hi_proc, &send_meta, lo_proc, &mut recv_meta);
-            recv_buff.resize(recv_meta[1] as usize, 0.0);
-            comm.sendrecv_f64_into(hi_proc, &atoms_buff[1], lo_proc, &mut recv_buff);
-            unpack_exchanged(&mut atoms, &registry, &recv_buff, recv_meta[0] as usize);
-        } else if hi_proc != -1 {
-            let send_meta = [hi_count, atoms_buff[1].len() as f64];
-            comm.send_f64(hi_proc, &send_meta);
-            comm.send_f64(hi_proc, &atoms_buff[1]);
-        } else if lo_proc != -1 {
-            // Receive only — probe-free into persistent buffers via a recv-only
-            // batch op (dest = -1): one Irecv, no MPI_Probe, no per-call heap Vec.
-            let mut recv_meta = [0.0f64; 2];
-            comm.sendrecv_batch_f64_into(&mut [SendRecvOp {
-                dest: -1,
-                send_buf: &[],
-                source: lo_proc,
-                recv_buf: &mut recv_meta,
-            }]);
-            recv_buff.resize(recv_meta[1] as usize, 0.0);
-            comm.sendrecv_batch_f64_into(&mut [SendRecvOp {
-                dest: -1,
-                send_buf: &[],
-                source: lo_proc,
-                recv_buf: &mut recv_buff,
-            }]);
-            unpack_exchanged(&mut atoms, &registry, &recv_buff, recv_meta[0] as usize);
+        let recv_lo_count = exchange_counted_payload(
+            &**comm,
+            hi_proc,
+            lo_proc,
+            hi_count,
+            &atoms_buff[1],
+            &mut recv_buff,
+        );
+        if lo_proc != -1 {
+            unpack_exchanged(&mut atoms, &registry, &recv_buff, recv_lo_count);
         }
     }
 
     buffers.exchange_buffs = atoms_buff;
     buffers.border_recv_buff = recv_buff;
 
-    // ── Single-hop safety check ──────────────────────────────────────────────
-    // Exchange is intentionally single-hop (one lo/hi swap per dimension): an
-    // atom can migrate at most one subdomain per step. With parallel insertion
-    // every atom is born inside its owner's subdomain, so a single hop always
-    // suffices — provided no atom moves more than one subdomain in a step
-    // (which would mean dt/skin is too large) and no insertion placed an atom
-    // far from its owner. If, after the pass, any local atom is still outside
-    // this subdomain in a decomposed dimension, the single hop did NOT suffice;
-    // fail hard so release builds cannot proceed with atoms owned by the wrong
-    // rank and later mis-bin them.
+    // Fail hard if single-hop migration left any local atom outside this rank's sub-domain.
     let mut lost = 0usize;
-    for i in 0..atoms.len() {
+    for i in 0..atoms.nlocal as usize {
         let lam = if domain.triclinic {
             let pr = atoms.pos[i];
-            Some(domain.x2lamda([pr[0] as f64, pr[1] as f64, pr[2] as f64]))
+            Some(domain.x2lamda([to_f64(pr[0]), to_f64(pr[1]), to_f64(pr[2])]))
         } else {
             None
         };
@@ -1959,7 +1682,7 @@ pub fn exchange(
                     domain.sub_lamda_high[dim],
                 ),
                 None => (
-                    atoms.pos[i][dim] as f64,
+                    to_f64(atoms.pos[i][dim]),
                     domain.sub_domain_low[dim],
                     domain.sub_domain_high[dim],
                 ),
@@ -1972,10 +1695,7 @@ pub fn exchange(
     }
     if lost > 0 {
         panic!(
-            "SOIL exchange left {lost} local atom(s) outside rank {}'s subdomain after one migration pass. \
-             At least one atom moved more than one subdomain in a step, a rebalance/deformation changed ownership by more than one rank, \
-             or insertion placed an atom far from its owner. Reduce timestep/displacement, rebalance more gradually, or reinsert atoms on their owning rank; \
-             multi-hop owner migration is not yet implemented.",
+            "SOIL exchange left {lost} local atom(s) outside rank {}'s subdomain after one migration pass",
             comm.rank()
         );
     }
@@ -2114,19 +1834,21 @@ mod tests {
         let (mut linear_atoms, domain, _neighbor, registry) = border_pack_fixture();
         let mut linear_buff = Vec::new();
         let mut linear_indices = Vec::new();
+        let params = BorderSwap {
+            dim: 0,
+            swap: 0,
+            change_pos: [0.0; 3],
+            vel_offset: [0.0; 3],
+            scan_end: 6,
+        };
         pack_border_atoms(
             &mut linear_atoms,
             &registry,
             None,
-            0,
-            0,
-            [0.0; 3],
-            [0.0; 3],
+            &params,
             &domain,
             &mut linear_buff,
             &mut linear_indices,
-            6,
-            domain.ghost_cutoff,
         );
 
         let (mut binned_atoms, domain, neighbor, registry) = border_pack_fixture();
@@ -2136,15 +1858,10 @@ mod tests {
             &mut binned_atoms,
             &registry,
             Some(&neighbor),
-            0,
-            0,
-            [0.0; 3],
-            [0.0; 3],
+            &params,
             &domain,
             &mut binned_buff,
             &mut binned_indices,
-            6,
-            domain.ghost_cutoff,
         );
 
         assert_eq!(binned_indices, linear_indices);
@@ -2347,12 +2064,9 @@ mod tests {
             1,
             &mut atoms,
             &registry,
-            &lo,
-            1.0,
-            &hi,
-            1.0,
-            &mut aggregate,
-            &mut recv,
+            (&lo, 1),
+            (&hi, 1),
+            (&mut aggregate, &mut recv),
         );
 
         assert_eq!(
@@ -2368,13 +2082,11 @@ mod tests {
         );
     }
 
-    /// Build a 2-local + 1-ghost atom set and a single self-send periodic swap
-    /// (atom 0 → ghost slot 2, offset +10 in x). Used by the two overlap tests.
     fn overlap_fixture() -> (Atom, CommTopology, AtomDataRegistry) {
         let mut atoms = Atom::new();
         atoms.push_test_atom(0, [1.0, 2.0, 3.0], 0.5, 1.0);
         atoms.push_test_atom(1, [4.0, 5.0, 6.0], 0.5, 1.0);
-        atoms.push_test_atom(2, [0.0, 0.0, 0.0], 0.5, 1.0); // ghost slot
+        atoms.push_test_atom(2, [0.0, 0.0, 0.0], 0.5, 1.0);
         atoms.vel[0] = [0.1, 0.2, 0.3];
         atoms.nlocal = 2;
         atoms.nghost = 1;
@@ -2386,7 +2098,7 @@ mod tests {
                 send_indices: vec![0],
                 recv_start: 2,
                 recv_count: 1,
-                to_proc: 0, // self-send (rank 0 → rank 0): periodic image onto self
+                to_proc: 0,
                 from_proc: 0,
                 periodic_offset: [10.0, 0.0, 0.0],
                 vel_offset: [0.0, 0.0, 0.0],
@@ -2396,22 +2108,14 @@ mod tests {
         (atoms, topo, AtomDataRegistry::new())
     }
 
-    /// `forward_comm_overlap` must (a) run the caller's overlap closure and
-    /// (b) produce exactly the ghost data `forward_comm` produces. Uses the
-    /// serial [`SingleProcessComm`] backend (no MPI runtime needed): the swap is
-    /// a periodic self-send, so `forward_comm_overlap` takes its "no batch ran"
-    /// path and still executes the closure — the substrate-level guarantee that
-    /// interior work is never dropped even when there are no real MPI messages.
     #[test]
     fn forward_comm_overlap_matches_forward_comm_and_runs_closure() {
         let comm = SingleProcessComm::new();
 
-        // Reference: standard forward_comm fills the ghost from local atom 0 + offset.
         let (mut ref_atoms, topo, registry) = overlap_fixture();
         let mut pool = Vec::new();
         forward_comm(&mut ref_atoms, &registry, &topo, &comm, &mut pool);
 
-        // Under test: forward_comm_overlap with a closure that records it ran.
         let (mut atoms, topo2, registry2) = overlap_fixture();
         let mut pool2 = Vec::new();
         let mut ran = false;
@@ -2433,7 +2137,6 @@ mod tests {
             ran,
             "overlap closure must execute during forward_comm_overlap"
         );
-        // Ghost position = local atom 0 shifted by the periodic offset; velocity copied.
         assert_eq!(
             atoms.pos[2], ref_atoms.pos[2],
             "ghost pos must match forward_comm"
@@ -2443,11 +2146,13 @@ mod tests {
             "ghost vel must match forward_comm"
         );
         assert_eq!(
-            atoms.pos[2][0] as f64, 11.0,
+            to_f64(atoms.pos[2][0]),
+            11.0,
             "pos[0]+offset applied to ghost"
         );
         assert_eq!(
-            atoms.vel[2][0] as f64, 0.1,
+            to_f64(atoms.vel[2][0]),
+            0.1,
             "ghost velocity copied from owner"
         );
     }

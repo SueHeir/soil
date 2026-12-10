@@ -1,9 +1,12 @@
 //! Bin-based CSR neighbor-list construction and distance filters.
 
+use std::ops::Range;
+
 use grass_scheduler::prelude::*;
 
 use super::rebuild::save_build_positions;
-use super::Neighbor;
+use super::{real_to_f64, real_vec3, Neighbor};
+use crate::precision::Real;
 use crate::{Atom, CommState, Domain};
 
 struct NeighborIndexWriter {
@@ -17,59 +20,83 @@ impl NeighborIndexWriter {
         Self { ptr, cap, len: 0 }
     }
 
+    /// Appends `value` to the pre-reserved buffer.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `self.len < self.cap` and `self.ptr` points to a valid
+    /// allocation of at least `self.cap` elements.
     #[inline(always)]
     unsafe fn push(&mut self, value: u32) {
         debug_assert!(self.len < self.cap);
+        // SAFETY: caller guarantees `self.len < self.cap` within the backing Vec allocation.
         *self.ptr.add(self.len) = value;
         self.len += 1;
     }
 }
 
+struct SortedBins<'a> {
+    pos: &'a [[f64; 3]],
+    atoms: &'a [u32],
+}
+
+#[derive(Clone, Copy)]
+struct PolydisperseQuery {
+    pi: [f64; 3],
+    si: f64,
+    skin_fraction_sq: f64,
+}
+
 #[inline(always)]
 unsafe fn append_uniform_range_scalar(
-    start: usize,
-    end: usize,
+    range: Range<usize>,
     pi: [f64; 3],
-    sorted_pos: &[[f64; 3]],
-    sorted_atoms: &[u32],
+    bins: &SortedBins<'_>,
     cutoff_sq: f64,
     writer: &mut NeighborIndexWriter,
 ) {
-    for m in start..end {
-        let pj = *sorted_pos.get_unchecked(m);
+    if range.start >= range.end {
+        return;
+    }
+    for (&pj, &atom_j) in bins.pos[range.clone()].iter().zip(&bins.atoms[range]) {
         let dx = pj[0] - pi[0];
         let dy = pj[1] - pi[1];
         let dz = pj[2] - pi[2];
         let r2 = dx.mul_add(dx, dy.mul_add(dy, dz * dz));
         if r2 < cutoff_sq {
-            writer.push(*sorted_atoms.get_unchecked(m));
+            // SAFETY: caller pre-reserved capacity for all candidates in `range`.
+            writer.push(atom_j);
         }
     }
 }
 
+/// # Safety
+///
+/// Caller must ensure AVX2 is supported, `range.end <= bins.pos.len() == bins.atoms.len()`,
+/// and `writer` has remaining capacity for `range.len()` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn append_uniform_range_avx2(
-    start: usize,
-    end: usize,
+    range: Range<usize>,
     pi: [f64; 3],
-    sorted_pos: &[[f64; 3]],
-    sorted_atoms: &[u32],
+    bins: &SortedBins<'_>,
     cutoff_sq: f64,
     writer: &mut NeighborIndexWriter,
 ) {
     use std::arch::x86_64::*;
 
+    debug_assert!(range.end <= bins.pos.len() && range.end <= bins.atoms.len());
     let px = _mm256_set1_pd(pi[0]);
     let py = _mm256_set1_pd(pi[1]);
     let pz = _mm256_set1_pd(pi[2]);
     let cutoff = _mm256_set1_pd(cutoff_sq);
-    let mut m = start;
-    while m + 4 <= end {
-        let p0 = *sorted_pos.get_unchecked(m);
-        let p1 = *sorted_pos.get_unchecked(m + 1);
-        let p2 = *sorted_pos.get_unchecked(m + 2);
-        let p3 = *sorted_pos.get_unchecked(m + 3);
+    let mut m = range.start;
+    while m + 4 <= range.end {
+        // SAFETY: `m + 4 <= range.end <= bins.pos.len()`.
+        let p0 = *bins.pos.get_unchecked(m);
+        let p1 = *bins.pos.get_unchecked(m + 1);
+        let p2 = *bins.pos.get_unchecked(m + 2);
+        let p3 = *bins.pos.get_unchecked(m + 3);
         let x = _mm256_set_pd(p3[0], p2[0], p1[0], p0[0]);
         let y = _mm256_set_pd(p3[1], p2[1], p1[1], p0[1]);
         let z = _mm256_set_pd(p3[2], p2[2], p1[2], p0[2]);
@@ -83,21 +110,20 @@ unsafe fn append_uniform_range_avx2(
         let mask = _mm256_movemask_pd(_mm256_cmp_pd(r2, cutoff, _CMP_LT_OQ));
         for lane in 0..4 {
             if (mask & (1 << lane)) != 0 {
-                writer.push(*sorted_atoms.get_unchecked(m + lane));
+                // SAFETY: `m + lane < m + 4 <= bins.atoms.len()` and `writer` has capacity.
+                writer.push(*bins.atoms.get_unchecked(m + lane));
             }
         }
         m += 4;
     }
-    append_uniform_range_scalar(m, end, pi, sorted_pos, sorted_atoms, cutoff_sq, writer);
+    append_uniform_range_scalar(m..range.end, pi, bins, cutoff_sq, writer);
 }
 
 #[inline(always)]
 unsafe fn append_uniform_range(
-    start: usize,
-    end: usize,
+    range: Range<usize>,
     pi: [f64; 3],
-    sorted_pos: &[[f64; 3]],
-    sorted_atoms: &[u32],
+    bins: &SortedBins<'_>,
     cutoff_sq: f64,
     use_simd: bool,
     writer: &mut NeighborIndexWriter,
@@ -105,79 +131,81 @@ unsafe fn append_uniform_range(
     #[cfg(target_arch = "x86_64")]
     {
         if use_simd {
-            append_uniform_range_avx2(start, end, pi, sorted_pos, sorted_atoms, cutoff_sq, writer);
+            append_uniform_range_avx2(range, pi, bins, cutoff_sq, writer);
             return;
         }
     }
     let _ = use_simd;
-    append_uniform_range_scalar(start, end, pi, sorted_pos, sorted_atoms, cutoff_sq, writer);
+    append_uniform_range_scalar(range, pi, bins, cutoff_sq, writer);
 }
 
 #[inline(always)]
 unsafe fn append_polydisperse_range_scalar(
-    start: usize,
-    end: usize,
-    pi: [f64; 3],
-    si: f64,
-    skin_fraction_sq: f64,
-    sorted_pos: &[[f64; 3]],
-    sorted_atoms: &[u32],
-    cutoff_radius: &[crate::precision::Real],
+    range: Range<usize>,
+    query: PolydisperseQuery,
+    bins: &SortedBins<'_>,
+    cutoff_radius: &[Real],
     writer: &mut NeighborIndexWriter,
 ) {
-    for m in start..end {
-        let j = *sorted_atoms.get_unchecked(m) as usize;
-        let pj = *sorted_pos.get_unchecked(m);
-        let dx = pj[0] - pi[0];
-        let dy = pj[1] - pi[1];
-        let dz = pj[2] - pi[2];
+    if range.start >= range.end {
+        return;
+    }
+    for (&pj, &atom_j) in bins.pos[range.clone()].iter().zip(&bins.atoms[range]) {
+        let j = atom_j as usize;
+        let dx = pj[0] - query.pi[0];
+        let dy = pj[1] - query.pi[1];
+        let dz = pj[2] - query.pi[2];
         let r2 = dx.mul_add(dx, dy.mul_add(dy, dz * dz));
-        let sum_skin = si + *cutoff_radius.get_unchecked(j) as f64;
-        if r2 < sum_skin * sum_skin * skin_fraction_sq {
-            writer.push(j as u32);
+        let sum_skin = query.si + real_to_f64(cutoff_radius[j]);
+        if r2 < sum_skin * sum_skin * query.skin_fraction_sq {
+            // SAFETY: caller pre-reserved capacity for all candidates in `range`.
+            writer.push(atom_j);
         }
     }
 }
 
+/// # Safety
+///
+/// Caller must ensure AVX2 is supported, `range.end <= bins.pos.len() == bins.atoms.len()`,
+/// every `bins.atoms[m] < cutoff_radius.len()`, and `writer` has remaining capacity for
+/// `range.len()` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn append_polydisperse_range_avx2(
-    start: usize,
-    end: usize,
-    pi: [f64; 3],
-    si: f64,
-    skin_fraction_sq: f64,
-    sorted_pos: &[[f64; 3]],
-    sorted_atoms: &[u32],
-    cutoff_radius: &[crate::precision::Real],
+    range: Range<usize>,
+    query: PolydisperseQuery,
+    bins: &SortedBins<'_>,
+    cutoff_radius: &[Real],
     writer: &mut NeighborIndexWriter,
 ) {
     use std::arch::x86_64::*;
 
-    let px = _mm256_set1_pd(pi[0]);
-    let py = _mm256_set1_pd(pi[1]);
-    let pz = _mm256_set1_pd(pi[2]);
-    let si_scalar = si;
-    let si = _mm256_set1_pd(si_scalar);
-    let skin = _mm256_set1_pd(skin_fraction_sq);
-    let mut m = start;
-    while m + 4 <= end {
-        let p0 = *sorted_pos.get_unchecked(m);
-        let p1 = *sorted_pos.get_unchecked(m + 1);
-        let p2 = *sorted_pos.get_unchecked(m + 2);
-        let p3 = *sorted_pos.get_unchecked(m + 3);
-        let j0 = *sorted_atoms.get_unchecked(m) as usize;
-        let j1 = *sorted_atoms.get_unchecked(m + 1) as usize;
-        let j2 = *sorted_atoms.get_unchecked(m + 2) as usize;
-        let j3 = *sorted_atoms.get_unchecked(m + 3) as usize;
+    debug_assert!(range.end <= bins.pos.len() && range.end <= bins.atoms.len());
+    let px = _mm256_set1_pd(query.pi[0]);
+    let py = _mm256_set1_pd(query.pi[1]);
+    let pz = _mm256_set1_pd(query.pi[2]);
+    let si = _mm256_set1_pd(query.si);
+    let skin = _mm256_set1_pd(query.skin_fraction_sq);
+    let mut m = range.start;
+    while m + 4 <= range.end {
+        // SAFETY: `m + 4 <= range.end <= bins.pos.len() == bins.atoms.len()`.
+        let p0 = *bins.pos.get_unchecked(m);
+        let p1 = *bins.pos.get_unchecked(m + 1);
+        let p2 = *bins.pos.get_unchecked(m + 2);
+        let p3 = *bins.pos.get_unchecked(m + 3);
+        let j0 = *bins.atoms.get_unchecked(m) as usize;
+        let j1 = *bins.atoms.get_unchecked(m + 1) as usize;
+        let j2 = *bins.atoms.get_unchecked(m + 2) as usize;
+        let j3 = *bins.atoms.get_unchecked(m + 3) as usize;
         let x = _mm256_set_pd(p3[0], p2[0], p1[0], p0[0]);
         let y = _mm256_set_pd(p3[1], p2[1], p1[1], p0[1]);
         let z = _mm256_set_pd(p3[2], p2[2], p1[2], p0[2]);
+        // SAFETY: caller guarantees every atom index in `bins.atoms` is `< cutoff_radius.len()`.
         let sj = _mm256_set_pd(
-            *cutoff_radius.get_unchecked(j3) as f64,
-            *cutoff_radius.get_unchecked(j2) as f64,
-            *cutoff_radius.get_unchecked(j1) as f64,
-            *cutoff_radius.get_unchecked(j0) as f64,
+            real_to_f64(*cutoff_radius.get_unchecked(j3)),
+            real_to_f64(*cutoff_radius.get_unchecked(j2)),
+            real_to_f64(*cutoff_radius.get_unchecked(j1)),
+            real_to_f64(*cutoff_radius.get_unchecked(j0)),
         );
         let dx = _mm256_sub_pd(x, px);
         let dy = _mm256_sub_pd(y, py);
@@ -191,70 +219,43 @@ unsafe fn append_polydisperse_range_avx2(
         let mask = _mm256_movemask_pd(_mm256_cmp_pd(r2, cutoff, _CMP_LT_OQ));
         for lane in 0..4 {
             if (mask & (1 << lane)) != 0 {
-                writer.push(*sorted_atoms.get_unchecked(m + lane));
+                // SAFETY: `m + lane < m + 4 <= bins.atoms.len()` and `writer` has capacity.
+                writer.push(*bins.atoms.get_unchecked(m + lane));
             }
         }
         m += 4;
     }
-    append_polydisperse_range_scalar(
-        m,
-        end,
-        pi,
-        si_scalar,
-        skin_fraction_sq,
-        sorted_pos,
-        sorted_atoms,
-        cutoff_radius,
-        writer,
-    );
+    append_polydisperse_range_scalar(m..range.end, query, bins, cutoff_radius, writer);
 }
 
 #[inline(always)]
 unsafe fn append_polydisperse_range(
-    start: usize,
-    end: usize,
-    pi: [f64; 3],
-    si: f64,
-    skin_fraction_sq: f64,
-    sorted_pos: &[[f64; 3]],
-    sorted_atoms: &[u32],
-    cutoff_radius: &[crate::precision::Real],
+    range: Range<usize>,
+    query: PolydisperseQuery,
+    bins: &SortedBins<'_>,
+    cutoff_radius: &[Real],
     use_simd: bool,
     writer: &mut NeighborIndexWriter,
 ) {
     #[cfg(target_arch = "x86_64")]
     {
         if use_simd {
-            append_polydisperse_range_avx2(
-                start,
-                end,
-                pi,
-                si,
-                skin_fraction_sq,
-                sorted_pos,
-                sorted_atoms,
-                cutoff_radius,
-                writer,
-            );
+            append_polydisperse_range_avx2(range, query, bins, cutoff_radius, writer);
             return;
         }
     }
     let _ = use_simd;
-    append_polydisperse_range_scalar(
-        start,
-        end,
-        pi,
-        si,
-        skin_fraction_sq,
-        sorted_pos,
-        sorted_atoms,
-        cutoff_radius,
-        writer,
-    );
+    append_polydisperse_range_scalar(range, query, bins, cutoff_radius, writer);
 }
 
-/// Compute bin grid parameters (count, size, origin, stencil) from domain bounds and cutoff.
-///
+#[inline(always)]
+fn stencil_cell(my_cell: usize, offset: i32, total_cells: usize) -> Option<usize> {
+    my_cell
+        .checked_add_signed(offset as isize)
+        .filter(|&c| c < total_cells)
+}
+
+/// Builds the CSR neighbor list using the spatial bin grid and precomputed stencil.
 pub fn bin_neighbor_list(
     atoms: Res<Atom>,
     mut neighbor: ResMut<Neighbor>,
@@ -268,10 +269,21 @@ pub fn bin_neighbor_list(
     comm_state.0 = CommState::CommunicateOnly;
     save_build_positions(&atoms, &mut neighbor);
 
+    let nx = neighbor.bin_count[0];
     let ny = neighbor.bin_count[1];
     let nz = neighbor.bin_count[2];
-    let nx = neighbor.bin_count[0];
     let total_cells = neighbor.bin_total_cells;
+    let grid_cells = (nx.max(0) as usize)
+        .saturating_mul(ny.max(0) as usize)
+        .saturating_mul(nz.max(0) as usize);
+    if nx <= 0 || ny <= 0 || nz <= 0 || total_cells == 0 || total_cells < grid_cells {
+        neighbor.neighbor_offsets.clear();
+        neighbor.neighbor_offsets.resize(nlocal + 1, 0);
+        neighbor.neighbor_indices.clear();
+        neighbor.local_cells_valid = false;
+        return;
+    }
+
     let inv_bsx = 1.0 / neighbor.bin_size[0];
     let inv_bsy = 1.0 / neighbor.bin_size[1];
     let inv_bsz = 1.0 / neighbor.bin_size[2];
@@ -279,8 +291,6 @@ pub fn bin_neighbor_list(
     let bin_oy = neighbor.bin_origin[1];
     let bin_oz = neighbor.bin_origin[2];
 
-    // Step 1: Assign each atom to a bin cell via floor((pos - origin) / bin_size).
-    // Reuse persistent arrays (taken via mem::take, returned at end) to avoid allocation.
     let mut atom_cell = std::mem::take(&mut neighbor.bin_atom_cell);
     atom_cell.clear();
     atom_cell.resize(total, 0u32);
@@ -288,50 +298,42 @@ pub fn bin_neighbor_list(
     bin_count_arr.clear();
     bin_count_arr.resize(total_cells, 0u32);
 
-    // N2: if `sort_atoms_by_bin` already computed the local atoms' cells this step
-    // (same grid, same formula), reuse them and bin only the boundary ghosts;
-    // otherwise bin every atom. Either way `bin_count_arr` ends up identical.
-    let reuse_local = neighbor.local_cells_valid && neighbor.sorted_local_cell.len() == nlocal;
+    let reuse_local = neighbor.local_cells_valid
+        && neighbor.sorted_local_cell.len() == nlocal
+        && neighbor
+            .sorted_local_cell
+            .iter()
+            .all(|&c| (c as usize) < total_cells);
     let sorted_local_cell = std::mem::take(&mut neighbor.sorted_local_cell);
     let ghost_start = if reuse_local {
-        // SAFETY: nlocal <= total; each cached cell is < total_cells (clamped at sort time).
-        for i in 0..nlocal {
-            let c = unsafe { *sorted_local_cell.get_unchecked(i) };
-            unsafe {
-                *atom_cell.get_unchecked_mut(i) = c;
-                *bin_count_arr.get_unchecked_mut(c as usize) += 1;
-            }
+        atom_cell[..nlocal].copy_from_slice(&sorted_local_cell);
+        for &c in &sorted_local_cell {
+            bin_count_arr[c as usize] += 1;
         }
         nlocal
     } else {
         0
     };
-    // SAFETY: i < total = atoms.len(), cell is clamped to 0..total_cells by clamp on cx/cy/cz.
-    for i in ghost_start..total {
-        let pi_real = unsafe { *atoms.pos.get_unchecked(i) };
-        // Triclinic: bin in fractional (lamda) coords (matches sort_atoms_by_bin).
-        let pi_f = [pi_real[0] as f64, pi_real[1] as f64, pi_real[2] as f64];
+    for (cell_out, &pi_real) in atom_cell[ghost_start..total]
+        .iter_mut()
+        .zip(&atoms.pos[ghost_start..total])
+    {
+        let pi_f = real_vec3(pi_real);
         let pi = if triclinic {
             domain.x2lamda(pi_f)
         } else {
             pi_f
         };
-        let cx = ((pi[0] - bin_ox) * inv_bsx).floor() as i32;
-        let cy = ((pi[1] - bin_oy) * inv_bsy).floor() as i32;
-        let cz = ((pi[2] - bin_oz) * inv_bsz).floor() as i32;
-        let cx = cx.clamp(0, nx - 1);
-        let cy = cy.clamp(0, ny - 1);
-        let cz = cz.clamp(0, nz - 1);
+        let cx = (((pi[0] - bin_ox) * inv_bsx).floor() as i32).clamp(0, nx - 1);
+        let cy = (((pi[1] - bin_oy) * inv_bsy).floor() as i32).clamp(0, ny - 1);
+        let cz = (((pi[2] - bin_oz) * inv_bsz).floor() as i32).clamp(0, nz - 1);
         let cell = (cx * ny * nz + cy * nz + cz) as u32;
-        unsafe {
-            *atom_cell.get_unchecked_mut(i) = cell;
-            *bin_count_arr.get_unchecked_mut(cell as usize) += 1;
-        }
+        *cell_out = cell;
+        bin_count_arr[cell as usize] += 1;
     }
     neighbor.sorted_local_cell = sorted_local_cell;
     neighbor.local_cells_valid = false;
 
-    // Step 2: Build CSR bin offsets (reuse persistent array)
     let mut bin_start = std::mem::take(&mut neighbor.bin_start);
     bin_start.clear();
     bin_start.resize(total_cells + 1, 0u32);
@@ -339,8 +341,6 @@ pub fn bin_neighbor_list(
         bin_start[c + 1] = bin_start[c] + bin_count_arr[c];
     }
 
-    // Place atoms into sorted order by bin — reuse bin_count_arr as write cursor
-    // Also record each atom's position in sorted_atoms for self-cell skip optimization
     let mut sorted_atoms = std::mem::take(&mut neighbor.bin_sorted_atoms);
     sorted_atoms.clear();
     sorted_atoms.resize(total, 0u32);
@@ -356,74 +356,56 @@ pub fn bin_neighbor_list(
         bin_count_arr[c] = pos + 1;
     }
 
-    // Step 2b: Build sorted position cache for cache-friendly inner loop access
     let mut sorted_pos = std::mem::take(&mut neighbor.bin_sorted_pos);
     sorted_pos.clear();
     sorted_pos.resize(total, [0.0; 3]);
-    for m in 0..total {
-        // SAFETY: sorted_atoms[m] was populated from 0..total, so < atoms.pos.len().
-        let p = unsafe {
-            *atoms
-                .pos
-                .get_unchecked(*sorted_atoms.get_unchecked(m) as usize)
-        };
-        sorted_pos[m] = [p[0] as f64, p[1] as f64, p[2] as f64];
+    for (pos_out, &atom_idx) in sorted_pos.iter_mut().zip(&sorted_atoms) {
+        let p = atoms.pos[atom_idx as usize];
+        *pos_out = real_vec3(p);
     }
 
-    // Step 3: Build CSR neighbor lists using forward stencil.
-    // Each pair is found exactly once: self cell uses j > i dedup,
-    // forward cells have positive offset so each pair appears once.
     let has_self = neighbor.bin_stencil_self;
     let skin_fraction = neighbor.skin_fraction;
     let uniform_cutoff_sq = neighbor.cached_uniform_cutoff_sq;
     let newton = neighbor.newton;
-    // Take stencil to avoid borrow conflict with neighbor_indices
     let stencil_forward = std::mem::take(&mut neighbor.bin_stencil_forward);
     let stencil_full = std::mem::take(&mut neighbor.bin_stencil);
     let stencil_nonself = std::mem::take(&mut neighbor.bin_stencil_nonself);
+    let stencil = if newton {
+        &stencil_forward
+    } else {
+        &stencil_nonself
+    };
 
     let prev_count = neighbor.neighbor_indices.len();
-    // Work with local vecs to avoid borrow conflicts through ResMut
     let mut offsets = std::mem::take(&mut neighbor.neighbor_offsets);
     let mut indices = std::mem::take(&mut neighbor.neighbor_indices);
     offsets.clear();
     indices.clear();
     offsets.reserve(nlocal + 1);
-    // Pre-allocate indices buffer generously; use unchecked writes with a counter
     let indices_cap = (prev_count + prev_count / 4).max(nlocal * 40);
     indices.reserve(indices_cap);
-    // Cache the buffer pointer + capacity so the hot inner loop's push does no
-    // per-element field reads. They're refreshed only on the (rare) grow path;
-    // `indices` is never read/written through its Vec API inside the loops, so the
-    // cached `iptr` stays valid until the next reserve (which re-derives it).
     let mut cap = indices.capacity();
 
-    // Reserve for all possible candidates once before distance filtering. This
-    // keeps Vec growth checks out of accepted-neighbor loops; the actual accepted
-    // pair count is always <= this conservative candidate count.
-    let reserve_stencil = if newton {
-        &stencil_forward
-    } else {
-        &stencil_nonself
-    };
+    // Reserve upper bound on accepted pairs so inner loops write without reallocation checks.
     let mut candidate_capacity = 0usize;
     for i in 0..nlocal {
-        let my_cell = unsafe { *atom_cell.get_unchecked(i) } as usize;
+        let my_cell = atom_cell[i] as usize;
         if has_self {
-            let cell_start = unsafe { *bin_start.get_unchecked(my_cell) } as usize;
-            let end = unsafe { *bin_start.get_unchecked(my_cell + 1) } as usize;
+            let cell_start = bin_start[my_cell] as usize;
+            let end = bin_start[my_cell + 1] as usize;
             if newton {
-                let self_start = unsafe { *atom_sorted_idx.get_unchecked(i) } as usize + 1;
+                let self_start = atom_sorted_idx[i] as usize + 1;
                 candidate_capacity += end.saturating_sub(self_start);
             } else {
                 candidate_capacity += end - cell_start;
             }
         }
-        for &offset in reserve_stencil.iter() {
-            let c = (my_cell as i32 + offset) as usize;
-            let start = unsafe { *bin_start.get_unchecked(c) } as usize;
-            let end = unsafe { *bin_start.get_unchecked(c + 1) } as usize;
-            candidate_capacity += end - start;
+        for &offset in stencil {
+            let Some(c) = stencil_cell(my_cell, offset, total_cells) else {
+                continue;
+            };
+            candidate_capacity += (bin_start[c + 1] - bin_start[c]) as usize;
         }
     }
     if candidate_capacity > cap {
@@ -433,70 +415,51 @@ pub fn bin_neighbor_list(
 
     let mut writer = NeighborIndexWriter::new(indices.as_mut_ptr(), cap);
     let use_simd = neighbor.distance_kernel.simd_available();
+    let bins = SortedBins {
+        pos: &sorted_pos,
+        atoms: &sorted_atoms,
+    };
 
-    // SAFETY invariants for all inner loops below:
-    // - m ranges bin_start[c]..bin_start[c+1], both < total (prefix sum of counts summing to total)
-    // - sorted_atoms[m] < total (populated from 0..total)
-    // - sorted_pos[m] valid for same range as sorted_atoms
-    // - c = my_cell + offset, where my_cell is clamped to valid bin range and offset is from stencil
-    // - bin_start has total_cells + 1 entries; c and c+1 are within bounds by stencil construction
-    // - Self-cell: start from atom_sorted_idx[i]+1 to skip all atoms at or before i in the bin.
-    //   Within the same bin, local atoms appear in index order (counting sort preserves insertion
-    //   order, and sort_atoms_by_bin pre-sorts locals by bin). Ghosts have index >= nlocal > i.
     if let Some(cutoff_sq) = uniform_cutoff_sq {
-        // Fast path: all atoms have the same skin — skip per-pair skin load
-        // Select stencil based on newton flag
-        let stencil = if newton {
-            &stencil_forward
-        } else {
-            &stencil_nonself
-        };
         for i in 0..nlocal {
             offsets.push(writer.len as u32);
-            let my_cell = unsafe { *atom_cell.get_unchecked(i) } as usize;
-            let self_pos = unsafe { *atom_sorted_idx.get_unchecked(i) } as usize;
-            let pi = unsafe { *sorted_pos.get_unchecked(self_pos) };
+            let my_cell = atom_cell[i] as usize;
+            let self_pos = atom_sorted_idx[i] as usize;
+            let pi = sorted_pos[self_pos];
 
             if has_self {
-                let cell_start = unsafe { *bin_start.get_unchecked(my_cell) } as usize;
-                let end = unsafe { *bin_start.get_unchecked(my_cell + 1) } as usize;
+                let cell_start = bin_start[my_cell] as usize;
+                let end = bin_start[my_cell + 1] as usize;
                 if newton {
-                    // Half list: start after atom i's position — all subsequent atoms
-                    // in this bin have j > i (locals in order, ghosts have index >= nlocal > i).
-                    let self_start = unsafe { *atom_sorted_idx.get_unchecked(i) } as usize + 1;
+                    // Counting sort preserves ascending local index order; ghosts have index >= nlocal > i.
+                    // SAFETY: `end <= total == bins.pos.len()`, `writer` capacity covers all candidates,
+                    // and `use_simd` was checked via runtime feature detection.
                     unsafe {
                         append_uniform_range(
-                            self_start,
-                            end,
+                            (self_pos + 1)..end,
                             pi,
-                            &sorted_pos,
-                            &sorted_atoms,
+                            &bins,
                             cutoff_sq,
                             use_simd,
                             &mut writer,
                         );
                     }
                 } else {
-                    // Full list: scan both sides of i's sorted position. This
-                    // produces the same self-cell candidates without testing
-                    // `j == i` for every atom in the cell.
+                    // SAFETY: `cell_start <= self_pos < end <= total == bins.pos.len()`, `writer`
+                    // capacity covers all candidates, and `use_simd` was runtime-checked.
                     unsafe {
                         append_uniform_range(
-                            cell_start,
-                            self_pos,
+                            cell_start..self_pos,
                             pi,
-                            &sorted_pos,
-                            &sorted_atoms,
+                            &bins,
                             cutoff_sq,
                             use_simd,
                             &mut writer,
                         );
                         append_uniform_range(
-                            self_pos + 1,
-                            end,
+                            (self_pos + 1)..end,
                             pi,
-                            &sorted_pos,
-                            &sorted_atoms,
+                            &bins,
                             cutoff_sq,
                             use_simd,
                             &mut writer,
@@ -505,80 +468,71 @@ pub fn bin_neighbor_list(
                 }
             }
 
-            for &offset in stencil.iter() {
-                let c = (my_cell as i32 + offset) as usize;
-                let start = unsafe { *bin_start.get_unchecked(c) } as usize;
-                let end = unsafe { *bin_start.get_unchecked(c + 1) } as usize;
+            for &offset in stencil {
+                let Some(c) = stencil_cell(my_cell, offset, total_cells) else {
+                    continue;
+                };
+                let start = bin_start[c] as usize;
+                let end = bin_start[c + 1] as usize;
+                // SAFETY: `start <= end <= total == bins.pos.len()`, `writer` capacity covers
+                // all candidates, and `use_simd` was runtime-checked.
                 unsafe {
-                    append_uniform_range(
-                        start,
-                        end,
-                        pi,
-                        &sorted_pos,
-                        &sorted_atoms,
-                        cutoff_sq,
-                        use_simd,
-                        &mut writer,
-                    );
+                    append_uniform_range(start..end, pi, &bins, cutoff_sq, use_simd, &mut writer);
                 }
             }
         }
     } else {
-        // Slow path: per-pair skin computation
+        assert!(
+            atoms.cutoff_radius.len() >= total,
+            "atoms.cutoff_radius len {} < atom count {}",
+            atoms.cutoff_radius.len(),
+            total
+        );
         let skin_fraction_sq = skin_fraction * skin_fraction;
-        let stencil = if newton {
-            &stencil_forward
-        } else {
-            &stencil_nonself
-        };
         for i in 0..nlocal {
             offsets.push(writer.len as u32);
-            let my_cell = unsafe { *atom_cell.get_unchecked(i) } as usize;
-            let self_pos = unsafe { *atom_sorted_idx.get_unchecked(i) } as usize;
-            let pi = unsafe { *sorted_pos.get_unchecked(self_pos) };
-            let si = unsafe { *atoms.cutoff_radius.get_unchecked(i) } as f64;
+            let my_cell = atom_cell[i] as usize;
+            let self_pos = atom_sorted_idx[i] as usize;
+            let query = PolydisperseQuery {
+                pi: sorted_pos[self_pos],
+                si: real_to_f64(atoms.cutoff_radius[i]),
+                skin_fraction_sq,
+            };
 
             if has_self {
-                let cell_start = unsafe { *bin_start.get_unchecked(my_cell) } as usize;
-                let end = unsafe { *bin_start.get_unchecked(my_cell + 1) } as usize;
+                let cell_start = bin_start[my_cell] as usize;
+                let end = bin_start[my_cell + 1] as usize;
                 if newton {
-                    let self_start = unsafe { *atom_sorted_idx.get_unchecked(i) } as usize + 1;
+                    // SAFETY: `end <= total == bins.pos.len()`, every `bins.atoms[m] < total <=
+                    // atoms.cutoff_radius.len()`, `writer` capacity covers all candidates, and
+                    // `use_simd` was runtime-checked.
                     unsafe {
                         append_polydisperse_range(
-                            self_start,
-                            end,
-                            pi,
-                            si,
-                            skin_fraction_sq,
-                            &sorted_pos,
-                            &sorted_atoms,
+                            (self_pos + 1)..end,
+                            query,
+                            &bins,
                             &atoms.cutoff_radius,
                             use_simd,
                             &mut writer,
                         );
                     }
                 } else {
+                    // SAFETY: `cell_start <= self_pos < end <= total == bins.pos.len()`, every
+                    // `bins.atoms[m] < total <= atoms.cutoff_radius.len()`, `writer` capacity
+                    // covers all candidates, and `use_simd` was runtime-checked.
                     unsafe {
                         append_polydisperse_range(
-                            cell_start,
-                            self_pos,
-                            pi,
-                            si,
-                            skin_fraction_sq,
-                            &sorted_pos,
-                            &sorted_atoms,
+                            cell_start..self_pos,
+                            query,
+                            &bins,
                             &atoms.cutoff_radius,
                             use_simd,
                             &mut writer,
                         );
                         append_polydisperse_range(
-                            self_pos + 1,
-                            end,
-                            pi,
-                            si,
-                            skin_fraction_sq,
-                            &sorted_pos,
-                            &sorted_atoms,
+                            (self_pos + 1)..end,
+                            query,
+                            &bins,
                             &atoms.cutoff_radius,
                             use_simd,
                             &mut writer,
@@ -587,19 +541,20 @@ pub fn bin_neighbor_list(
                 }
             }
 
-            for &offset in stencil.iter() {
-                let c = (my_cell as i32 + offset) as usize;
-                let start = unsafe { *bin_start.get_unchecked(c) } as usize;
-                let end = unsafe { *bin_start.get_unchecked(c + 1) } as usize;
+            for &offset in stencil {
+                let Some(c) = stencil_cell(my_cell, offset, total_cells) else {
+                    continue;
+                };
+                let start = bin_start[c] as usize;
+                let end = bin_start[c + 1] as usize;
+                // SAFETY: `start <= end <= total == bins.pos.len()`, every `bins.atoms[m] < total
+                // <= atoms.cutoff_radius.len()`, `writer` capacity covers all candidates, and
+                // `use_simd` was runtime-checked.
                 unsafe {
                     append_polydisperse_range(
-                        start,
-                        end,
-                        pi,
-                        si,
-                        skin_fraction_sq,
-                        &sorted_pos,
-                        &sorted_atoms,
+                        start..end,
+                        query,
+                        &bins,
                         &atoms.cutoff_radius,
                         use_simd,
                         &mut writer,
@@ -608,8 +563,9 @@ pub fn bin_neighbor_list(
             }
         }
     }
-    // SAFETY: nidx elements were written via raw pointer; all < capacity.
+
     let nidx = writer.len;
+    // SAFETY: `writer` initialized `0..nidx` and `nidx <= candidate_capacity <= indices.capacity()`.
     unsafe { indices.set_len(nidx) };
     offsets.push(nidx as u32);
 

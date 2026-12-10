@@ -1,66 +1,62 @@
 //! CSR neighbor-pair iteration.
 
+use std::slice;
+
 use super::Neighbor;
 
 /// Iterator over `(i, j)` neighbor pairs from the CSR neighbor list.
-///
-/// Created by [`Neighbor::pairs()`]. Yields each pair exactly once, with `i` as a
-/// local atom index and `j` as either local or ghost. Uses `unsafe` index access
-/// for performance in the inner loop (validated by CSR construction invariants).
 pub struct PairIter<'a> {
     offsets: &'a [u32],
     indices: &'a [u32],
-    nlocal: usize,
-    /// Current local atom index (row in the CSR).
     i: usize,
-    /// Current position within `indices` for atom `i`'s neighbors.
-    k: usize,
-    /// End position within `indices` for atom `i`'s neighbors.
-    end: usize,
+    row: slice::Iter<'a, u32>,
 }
 
 impl<'a> Iterator for PairIter<'a> {
     type Item = (usize, usize);
+
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        while self.k >= self.end {
+        loop {
+            if let Some(&j) = self.row.next() {
+                return Some((self.i, j as usize));
+            }
             self.i += 1;
-            if self.i >= self.nlocal {
+            if self.i + 1 >= self.offsets.len() {
                 return None;
             }
-            // SAFETY: self.i < self.nlocal <= offsets.len() - 1, so self.i and self.i + 1 are in bounds.
-            unsafe {
-                self.k = *self.offsets.get_unchecked(self.i) as usize;
-                self.end = *self.offsets.get_unchecked(self.i + 1) as usize;
-            }
+            let start = self.offsets[self.i] as usize;
+            let end = self.offsets[self.i + 1] as usize;
+            self.row = self.indices[start..end].iter();
         }
-        // SAFETY: self.k < self.end <= indices.len() (from CSR construction).
-        let j = unsafe { *self.indices.get_unchecked(self.k) } as usize;
-        self.k += 1;
-        Some((self.i, j))
     }
 }
 
 impl Neighbor {
-    /// Iterate over all (i, j) pairs from the CSR neighbor list.
-    /// `nlocal` is the number of local atoms (only local atoms own neighbor lists).
+    /// Iterates over all `(i, j)` pairs for the first `nlocal` local atoms.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nlocal > 0` and `neighbor_offsets.len() <= nlocal`, or if any
+    /// CSR row range `neighbor_offsets[i]..neighbor_offsets[i + 1]` is inverted
+    /// or out of bounds for `neighbor_indices`.
     pub fn pairs(&self, nlocal: usize) -> PairIter<'_> {
-        let end = if nlocal > 0 {
-            self.neighbor_offsets[1] as usize
-        } else {
-            0
-        };
+        if nlocal == 0 {
+            return PairIter {
+                offsets: &[],
+                indices: &[],
+                i: 0,
+                row: [].iter(),
+            };
+        }
+        let offsets = &self.neighbor_offsets[..=nlocal];
+        let start = offsets[0] as usize;
+        let end = offsets[1] as usize;
         PairIter {
-            offsets: &self.neighbor_offsets,
+            offsets,
             indices: &self.neighbor_indices,
-            nlocal,
             i: 0,
-            k: if nlocal > 0 {
-                self.neighbor_offsets[0] as usize
-            } else {
-                0
-            },
-            end,
+            row: self.neighbor_indices[start..end].iter(),
         }
     }
 }

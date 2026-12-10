@@ -56,7 +56,7 @@ fn bin_neighbor_list_finds_close_pair() {
 
     let n = app.get_resource_ref::<Neighbor>().unwrap();
     assert!(
-        n.neighbor_indices.len() >= 1,
+        !n.neighbor_indices.is_empty(),
         "bin neighbor list should find the close pair"
     );
     // Check CSR: atom 0's neighbors should contain 1
@@ -141,8 +141,8 @@ fn bin_neighbor_list_matches_reference() {
     // Bin-based neighbor list
     let mut app_bin = App::new();
     let mut atom_bin = Atom::new();
-    for i in 0..n {
-        push_atom(&mut atom_bin, i as u32, positions[i], radius);
+    for (i, &pos) in positions.iter().enumerate() {
+        push_atom(&mut atom_bin, i as u32, pos, radius);
     }
     atom_bin.nlocal = n as u32;
     atom_bin.natoms = n as u64;
@@ -278,8 +278,7 @@ fn legacy_full_neighbor_directed_pairs(
     let skin_fraction_sq = neighbor.skin_fraction * neighbor.skin_fraction;
     for i in 0..nlocal {
         let my_cell = neighbor.bin_atom_cell[i] as usize;
-        let pi = atom.pos[i];
-        let pi = [pi[0] as f64, pi[1] as f64, pi[2] as f64];
+        let pi = real_vec3(atom.pos[i]);
         for &offset in &neighbor.bin_stencil {
             let c = (my_cell as i32 + offset) as usize;
             let start = neighbor.bin_start[c] as usize;
@@ -404,8 +403,8 @@ fn triclinic_bin_neighbor_list_matches_reference() {
 
     let mut app = App::new();
     let mut atom = Atom::new();
-    for i in 0..n {
-        push_atom(&mut atom, i as u32, positions[i], radius);
+    for (i, &pos) in positions.iter().enumerate() {
+        push_atom(&mut atom, i as u32, pos, radius);
     }
     atom.nlocal = n as u32;
     atom.natoms = n as u64;
@@ -463,4 +462,124 @@ fn triclinic_bin_neighbor_list_matches_reference() {
             pair
         );
     }
+}
+
+#[test]
+#[should_panic]
+fn pair_iter_panics_on_short_offsets() {
+    let mut neighbor = Neighbor::new();
+    neighbor.neighbor_offsets = vec![0, 1];
+    neighbor.neighbor_indices = vec![1];
+    let _ = neighbor.pairs(2).collect::<Vec<_>>();
+}
+
+#[test]
+#[should_panic]
+fn pair_iter_panics_on_oob_indices() {
+    let mut neighbor = Neighbor::new();
+    neighbor.neighbor_offsets = vec![0, 1, 5];
+    neighbor.neighbor_indices = vec![1];
+    let _ = neighbor.pairs(2).collect::<Vec<_>>();
+}
+
+#[test]
+#[should_panic]
+fn pair_iter_panics_on_inverted_offsets() {
+    let mut neighbor = Neighbor::new();
+    neighbor.neighbor_offsets = vec![2, 1];
+    neighbor.neighbor_indices = vec![0, 1];
+    let _ = neighbor.pairs(1).collect::<Vec<_>>();
+}
+
+#[test]
+fn bin_neighbor_list_handles_clamped_boundary_cells_without_oob() {
+    for newton in [true, false] {
+        for radii in [[0.5, 0.5, 0.5, 0.5], [0.4, 0.6, 0.5, 0.7]] {
+            let mut app = App::new();
+            let mut atom = Atom::new();
+            // Place pairs far outside both ends of the bin grid so they clamp to cell 0
+            // and cell total_cells - 1.
+            push_atom(&mut atom, 0, [-100.0, -100.0, -100.0], radii[0]);
+            push_atom(&mut atom, 1, [-99.8, -100.0, -100.0], radii[1]);
+            push_atom(&mut atom, 2, [100.0, 100.0, 100.0], radii[2]);
+            push_atom(&mut atom, 3, [100.2, 100.0, 100.0], radii[3]);
+            atom.nlocal = 4;
+            atom.natoms = 4;
+
+            let mut domain = crate::Domain::new();
+            domain.sub_domain_low = [0.0, 0.0, 0.0];
+            domain.sub_domain_high = [2.0, 2.0, 2.0];
+            domain.sub_length = [2.0, 2.0, 2.0];
+
+            let mut neighbor = Neighbor::new();
+            neighbor.skin_fraction = 1.0;
+            neighbor.bin_min_size = 1.0;
+            neighbor.newton = newton;
+
+            app.add_resource(atom);
+            app.add_resource(neighbor);
+            app.add_resource(domain);
+            app.add_resource(NeighborConfig {
+                newton,
+                ..NeighborConfig::default()
+            });
+            app.add_resource(CurrentState(CommState::FullRebuild));
+            app.add_resource(crate::CommResource(Box::new(
+                crate::SingleProcessComm::new(),
+            )));
+            app.add_setup_system(neighbor_setup, ScheduleSetupSet::PostSetup);
+            app.add_update_system(bin_neighbor_list, ParticleSimScheduleSet::Neighbor);
+            app.organize_systems();
+            app.setup();
+            app.run();
+
+            let neigh = app.get_resource_ref::<Neighbor>().unwrap();
+            let mut pairs: Vec<(usize, usize)> = neigh.pairs(4).collect();
+            pairs.sort();
+            if newton {
+                assert_eq!(pairs, vec![(0, 1), (2, 3)]);
+            } else {
+                assert_eq!(pairs, vec![(0, 1), (1, 0), (2, 3), (3, 2)]);
+            }
+        }
+    }
+}
+
+#[test]
+fn bin_neighbor_list_ignores_out_of_range_sorted_local_cell() {
+    let mut app = App::new();
+    let mut atom = Atom::new();
+    push_atom(&mut atom, 0, [0.5, 0.5, 0.5], 0.5);
+    push_atom(&mut atom, 1, [0.9, 0.5, 0.5], 0.5);
+    atom.nlocal = 2;
+    atom.natoms = 2;
+
+    let mut domain = crate::Domain::new();
+    domain.sub_domain_low = [0.0, 0.0, 0.0];
+    domain.sub_domain_high = [2.0, 2.0, 2.0];
+    domain.sub_length = [2.0, 2.0, 2.0];
+
+    let mut neighbor = Neighbor::new();
+    neighbor.skin_fraction = 1.0;
+    neighbor.bin_min_size = 1.0;
+    neighbor.sorted_local_cell = vec![u32::MAX, u32::MAX];
+    neighbor.local_cells_valid = true;
+
+    app.add_resource(atom);
+    app.add_resource(neighbor);
+    app.add_resource(domain);
+    app.add_resource(NeighborConfig::default());
+    app.add_resource(CurrentState(CommState::FullRebuild));
+    app.add_resource(crate::CommResource(Box::new(
+        crate::SingleProcessComm::new(),
+    )));
+    app.add_setup_system(neighbor_setup, ScheduleSetupSet::PostSetup);
+    app.add_update_system(bin_neighbor_list, ParticleSimScheduleSet::Neighbor);
+    app.organize_systems();
+    app.setup();
+    app.run();
+
+    let neigh = app.get_resource_ref::<Neighbor>().unwrap();
+    let pairs: Vec<(usize, usize)> = neigh.pairs(2).collect();
+    assert_eq!(pairs, vec![(0, 1)]);
 }

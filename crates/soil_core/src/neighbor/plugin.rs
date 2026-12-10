@@ -3,7 +3,9 @@
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 
-use super::{bin_neighbor_list, decide_rebuild, sort_atoms_by_bin, Neighbor, NeighborConfig};
+use super::{
+    bin_neighbor_list, decide_rebuild, real_to_f64, sort_atoms_by_bin, Neighbor, NeighborConfig,
+};
 use crate::{
     Atom, CommResource, CommState, Config, Domain, ParticleSimScheduleSet, ScheduleSetupSet,
 };
@@ -32,13 +34,7 @@ impl SystemLabel for SortAtomsSystem {
 /// Stable scheduler key for [`sort_atoms_by_bin`].
 pub const SORT_ATOMS: SystemKey<SortAtomsSystem> = SystemKey::new();
 
-/// # Systems registered
-///
-/// - **Setup**: [`neighbor_read_input`] (reads `[neighbor]` config) and
-///   [`neighbor_setup`] (computes bin grid, ghost cutoff).
-/// - **Update**: [`decide_rebuild`] (displacement check),
-///   [`sort_atoms_by_bin`] (cache-locality reordering),
-///   [`bin_neighbor_list`] (bin-based neighbor construction).
+/// Registers neighbor-list configuration, rebuild policy, spatial sorting, and bin-list construction.
 pub struct NeighborPlugin;
 
 impl Plugin for NeighborPlugin {
@@ -95,9 +91,7 @@ distance_kernel = "scalar""#,
     }
 }
 
-/// Setup system: reads `[neighbor]` config values into the [`Neighbor`] resource.
-///
-/// Runs at [`ScheduleSetupSet::Setup`]. Prints the rebuild strategy on rank 0.
+/// Copies `[neighbor]` config values into the [`Neighbor`] resource.
 pub fn neighbor_read_input(
     config: Res<NeighborConfig>,
     mut neighbor: ResMut<Neighbor>,
@@ -129,12 +123,7 @@ pub fn neighbor_read_input(
     }
 }
 
-/// Setup system: computes bin grid, ghost cutoff, and stencil from atom cutoff radii.
-///
-/// Runs at [`ScheduleSetupSet::PostSetup`] after atoms are created. Determines:
-/// - `max_cutoff = 2 * max_skin * skin_fraction` (largest pairwise neighbor distance)
-/// - `ghost_cutoff = max_cutoff + displacement_buffer` (communication distance for ghosts)
-/// - Bin grid dimensions, stencil offsets, and PBC flags
+/// Computes the bin grid, ghost cutoff, and stencil from the global maximum atom cutoff radius.
 pub fn neighbor_setup(
     _config: Res<NeighborConfig>,
     mut neighbor: ResMut<Neighbor>,
@@ -142,27 +131,18 @@ pub fn neighbor_setup(
     atoms: ResMut<Atom>,
     comm: Res<CommResource>,
 ) {
-    // Compute max neighbor cutoff = (skin_i + skin_j) * skin_fraction = 2 * max_skin * skin_fraction
-    // Use global reduction: at PostSetup, atoms may only be on rank 0 (before exchange).
+    // Global max via negated min: at PostSetup atoms may only exist on rank 0.
     let local_max_skin = atoms
         .cutoff_radius
         .iter()
-        .map(|&c| c as f64)
+        .map(|&c| real_to_f64(c))
         .fold(0.0f64, f64::max);
-    let max_skin = -comm.all_reduce_min_f64(-local_max_skin); // global max via negated min
-                                                              // When no particles exist yet (e.g. rate-based insertion), fall back to bin_size
-                                                              // so ghost_cutoff is sensible. The cutoff will be updated on first neighbor rebuild.
+    let max_skin = -comm.all_reduce_min_f64(-local_max_skin);
     let max_cutoff = if max_skin > 0.0 {
         2.0 * max_skin * neighbor.skin_fraction
     } else {
         neighbor.bin_min_size
     };
-    // Add displacement buffer to ghost_cutoff so atoms don't drift in/out of the
-    // ghost zone between neighbor rebuilds. Without this padding, ghost count
-    // fluctuates every step, forcing unnecessary neighbor rebuilds.
-    // Max per-atom displacement before rebuild = (skin_fraction - 1) * radius_i.
-    // Two largest atoms can each move by the largest budget, so pad the globally
-    // largest skinned pair cutoff by 2 * max_budget.
     let displacement_buffer = if max_skin > 0.0 {
         (neighbor.skin_fraction - 1.0) * max_skin
     } else {
@@ -180,9 +160,7 @@ pub fn neighbor_setup(
             2.0 * displacement_buffer
         );
     }
-    // Single-process: bin_size >= cutoff gives stencil range=1, keeping bin_start
-    // small enough (< 64KB) for L1 cache and only 13 forward stencil cells.
-    // Multi-process: use cutoff/2 so subdomains have enough bins for correct stencil.
+
     let required_bin = if comm.size() > 1 {
         max_cutoff * 0.5
     } else {
@@ -203,7 +181,6 @@ pub fn neighbor_setup(
         );
     }
 
-    // Compute bin grid, stencil, and PBC box using shared helper
     super::grid::compute_bin_grid(&mut neighbor, &domain, comm.size());
     neighbor.pbc_flags = domain.periodic_flags();
 

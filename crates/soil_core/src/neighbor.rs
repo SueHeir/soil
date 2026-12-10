@@ -1,9 +1,4 @@
 //! Neighbor list construction for particle simulations.
-//!
-//! This facade preserves the public neighbor API while keeping the hot path split
-//! across focused modules for configuration/state, rebuild policy, bin grid and
-//! stencil construction, pair-list construction, spatial sorting, CSR iteration,
-//! and tests.
 
 mod config;
 mod csr;
@@ -24,6 +19,23 @@ pub use plugin::{
 pub use rebuild::decide_rebuild;
 pub use sorting::sort_atoms_by_bin;
 pub use state::{classify_boundary_atoms, Neighbor};
+
+#[inline(always)]
+fn real_to_f64(v: crate::Real) -> f64 {
+    #[cfg(feature = "precision-double")]
+    {
+        v
+    }
+    #[cfg(not(feature = "precision-double"))]
+    {
+        f64::from(v)
+    }
+}
+
+#[inline(always)]
+fn real_vec3(v: [crate::Real; 3]) -> [f64; 3] {
+    [real_to_f64(v[0]), real_to_f64(v[1]), real_to_f64(v[2])]
+}
 
 #[cfg(test)]
 mod tests;

@@ -19,15 +19,12 @@ pub(super) fn default_distance_kernel() -> NeighborDistanceKernel {
 }
 
 /// Distance-filter implementation used by the bin neighbor builder.
-///
-/// `Scalar` is the stable reference path. `Simd` enables a runtime-gated SIMD
-/// kernel where supported, falling back to the scalar kernel otherwise.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum NeighborDistanceKernel {
     /// Always use scalar distance checks.
     Scalar,
-    /// Use the SIMD distance kernel when the current target supports it.
+    /// Use the SIMD distance kernel when supported at runtime.
     Simd,
 }
 
@@ -48,9 +45,9 @@ fn simd_distance_available() -> bool {
     false
 }
 
+/// TOML `[neighbor]` configuration for rebuild policy, binning, and distance kernel.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
-/// TOML `[neighbor]` — neighbor list rebuild and binning settings.
 pub struct NeighborConfig {
     /// Multiplier on pairwise cutoff for neighbor skin distance.
     #[serde(default = "default_one_f64")]
@@ -58,20 +55,19 @@ pub struct NeighborConfig {
     /// Minimum bin size for bin-based neighbor lists.
     #[serde(default = "default_one_f64")]
     pub bin_size: f64,
-    /// Rebuild every N steps (0 = displacement-based only)
+    /// Rebuild every N steps (`0` = displacement-based only).
     #[serde(default = "default_zero_usize")]
     pub every: usize,
-    /// When true and every > 0, also check displacement threshold (like LAMMPS "check yes")
+    /// Also check displacement threshold when `every > 0`.
     #[serde(default = "default_true")]
     pub check: bool,
-    /// Sort atoms by spatial bin every N steps for cache locality (0 = disabled).
+    /// Sort atoms by spatial bin every N steps (`0` = disabled).
     #[serde(default = "default_sort_every")]
     pub sort_every: usize,
-    /// Newton's third law optimization: true = half neighbor list + reverse comm,
-    /// false = full neighbor list, no reverse comm.
+    /// Newton's third law mode (`true` = half list + reverse comm, `false` = full list).
     #[serde(default = "default_true")]
     pub newton: bool,
-    /// Distance-filter kernel for neighbor construction: `scalar` or `simd`.
+    /// Distance-filter kernel: `scalar` or `simd`.
     #[serde(default = "default_distance_kernel")]
     pub distance_kernel: NeighborDistanceKernel,
 }

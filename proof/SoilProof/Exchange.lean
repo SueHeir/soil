@@ -1899,6 +1899,490 @@ theorem classifyComm_eq_classify1D_single_hop {n : Nat} {hn : 0 < n}
         simp only [Nat.zero_mul]; omega
       simp only [h1, h3, ↓reduceIte]
 
+/-- For `n = 2` (periodic two-rank same-neighbor case in `comm.rs`), every particle
+    already in rank `r`'s subdomain is classified `.keep`. -/
+theorem classifyComm_two_rank_keep (u : UniformPeriodicAxis 2 (by omega))
+    (r : Fin 2) (x : Nat) (hown : r.val * u.width ≤ x ∧ x < (r.val + 1) * u.width) :
+    u.classifyComm r x = .keep := by
+  have hw := u.hwidth
+  have h2w : ((2 * u.width : Nat) : Int) = 2 * (u.width : Int) := Int.natCast_mul 2 u.width
+  unfold classifyComm minImage2 boxSize
+  dsimp only
+  rw [h2w]
+  have hr : r.val = 0 ∨ r.val = 1 := by omega
+  rcases hr with hr0 | hr1
+  · rw [hr0] at hown ⊢
+    simp only [Nat.zero_mul, Nat.zero_add, Nat.one_mul] at hown
+    have hlo_eq : (if 2 * ((x : Int) - (0 : Nat) * (u.width : Int)) > 2 * (u.width : Int) then
+        (x : Int) - (0 : Nat) * (u.width : Int) - 2 * (u.width : Int)
+      else if 2 * ((x : Int) - (0 : Nat) * (u.width : Int)) < -(2 * (u.width : Int)) then
+        (x : Int) - (0 : Nat) * (u.width : Int) + 2 * (u.width : Int)
+      else (x : Int) - (0 : Nat) * (u.width : Int)) = (x : Int) := by
+      split
+      · omega
+      · split <;> omega
+    have hhi_eq : (if 2 * ((x : Int) - ((0 : Nat) + 1) * (u.width : Int)) > 2 * (u.width : Int) then
+        (x : Int) - ((0 : Nat) + 1) * (u.width : Int) - 2 * (u.width : Int)
+      else if 2 * ((x : Int) - ((0 : Nat) + 1) * (u.width : Int)) < -(2 * (u.width : Int)) then
+        (x : Int) - ((0 : Nat) + 1) * (u.width : Int) + 2 * (u.width : Int)
+      else (x : Int) - ((0 : Nat) + 1) * (u.width : Int)) = (x : Int) - (u.width : Int) := by
+      split
+      · omega
+      · split <;> omega
+    rw [hlo_eq, hhi_eq]
+    have h1 : ¬ ((x : Int) < 0) := by omega
+    have h2 : ¬ ((x : Int) - (u.width : Int) ≥ 0) := by omega
+    simp only [h1, h2, ↓reduceIte]
+  · rw [hr1] at hown ⊢
+    simp only [Nat.one_mul] at hown
+    have hlo_eq : (if 2 * ((x : Int) - (1 : Nat) * (u.width : Int)) > 2 * (u.width : Int) then
+        (x : Int) - (1 : Nat) * (u.width : Int) - 2 * (u.width : Int)
+      else if 2 * ((x : Int) - (1 : Nat) * (u.width : Int)) < -(2 * (u.width : Int)) then
+        (x : Int) - (1 : Nat) * (u.width : Int) + 2 * (u.width : Int)
+      else (x : Int) - (1 : Nat) * (u.width : Int)) = (x : Int) - (u.width : Int) := by
+      split
+      · omega
+      · split <;> omega
+    have hhi_eq : (if 2 * ((x : Int) - ((1 : Nat) + 1) * (u.width : Int)) > 2 * (u.width : Int) then
+        (x : Int) - ((1 : Nat) + 1) * (u.width : Int) - 2 * (u.width : Int)
+      else if 2 * ((x : Int) - ((1 : Nat) + 1) * (u.width : Int)) < -(2 * (u.width : Int)) then
+        (x : Int) - ((1 : Nat) + 1) * (u.width : Int) + 2 * (u.width : Int)
+      else (x : Int) - ((1 : Nat) + 1) * (u.width : Int)) = (x : Int) - 2 * (u.width : Int) := by
+      split
+      · omega
+      · split <;> omega
+    rw [hlo_eq, hhi_eq]
+    have h1 : ¬ ((x : Int) - (u.width : Int) < 0) := by omega
+    have h2 : ¬ ((x : Int) - 2 * (u.width : Int) ≥ 0) := by omega
+    simp only [h1, h2, ↓reduceIte]
+
+/-- For `n = 2` (periodic two-rank same-neighbor case in `comm.rs`), every particle
+    owned by the other rank `t ≠ r` is routed out (never `.keep`), and both faces
+    `stepLo1D` and `stepHi1D` point to the same peer `t`. -/
+theorem classifyComm_two_rank_migrate (u : UniformPeriodicAxis 2 (by omega))
+    (r t : Fin 2) (hne : r ≠ t) (x : Nat)
+    (hown : t.val * u.width ≤ x ∧ x < (t.val + 1) * u.width) :
+    u.classifyComm r x ≠ .keep ∧
+    stepLo1D 2 (by omega) true r = some t ∧
+    stepHi1D 2 (by omega) true r = some t := by
+  have hw := u.hwidth
+  have h2w : ((2 * u.width : Nat) : Int) = 2 * (u.width : Int) := Int.natCast_mul 2 u.width
+  have hne_val : r.val ≠ t.val := fun h => hne (Fin.ext h)
+  have hcases : (r.val = 0 ∧ t.val = 1) ∨ (r.val = 1 ∧ t.val = 0) := by omega
+  rcases hcases with ⟨hr0, ht1⟩ | ⟨hr1, ht0⟩
+  · refine ⟨?_, ?_, ?_⟩
+    · unfold classifyComm minImage2 boxSize
+      dsimp only
+      rw [h2w, hr0]
+      rw [ht1] at hown
+      simp only [Nat.one_mul] at hown
+      by_cases hgt : 2 * ((x : Int) - (0 : Nat) * (u.width : Int)) > 2 * (u.width : Int)
+      · have hneg : (x : Int) - (0 : Nat) * (u.width : Int) - 2 * (u.width : Int) < 0 := by omega
+        simp only [hgt, hneg, ↓reduceIte]
+        decide
+      · have hlo_eq : (if 2 * ((x : Int) - (0 : Nat) * (u.width : Int)) > 2 * (u.width : Int) then
+            (x : Int) - (0 : Nat) * (u.width : Int) - 2 * (u.width : Int)
+          else if 2 * ((x : Int) - (0 : Nat) * (u.width : Int)) < -(2 * (u.width : Int)) then
+            (x : Int) - (0 : Nat) * (u.width : Int) + 2 * (u.width : Int)
+          else (x : Int) - (0 : Nat) * (u.width : Int)) = (x : Int) := by
+          split
+          · omega
+          · split <;> omega
+        have hhi_eq : (if 2 * ((x : Int) - ((0 : Nat) + 1) * (u.width : Int)) > 2 * (u.width : Int) then
+            (x : Int) - ((0 : Nat) + 1) * (u.width : Int) - 2 * (u.width : Int)
+          else if 2 * ((x : Int) - ((0 : Nat) + 1) * (u.width : Int)) < -(2 * (u.width : Int)) then
+            (x : Int) - ((0 : Nat) + 1) * (u.width : Int) + 2 * (u.width : Int)
+          else (x : Int) - ((0 : Nat) + 1) * (u.width : Int)) = (x : Int) - (u.width : Int) := by
+          split
+          · omega
+          · split <;> omega
+        rw [hlo_eq, hhi_eq]
+        have h1 : ¬ ((x : Int) < 0) := by omega
+        have h2 : (x : Int) - (u.width : Int) ≥ 0 := by omega
+        simp only [h1, h2, ↓reduceIte]
+        decide
+    · unfold stepLo1D
+      simp only [hr0, Nat.lt_irrefl, ↓reduceDIte, ↓reduceIte, Option.some.injEq]
+      exact Fin.ext (by dsimp; omega)
+    · unfold stepHi1D
+      have hlt : r.val + 1 < 2 := by omega
+      simp only [hlt, ↓reduceDIte, Option.some.injEq]
+      exact Fin.ext (by dsimp; omega)
+  · refine ⟨?_, ?_, ?_⟩
+    · unfold classifyComm minImage2 boxSize
+      dsimp only
+      rw [h2w, hr1]
+      rw [ht0] at hown
+      simp only [Nat.zero_mul, Nat.zero_add, Nat.one_mul] at hown
+      have hlo_eq : (if 2 * ((x : Int) - (1 : Nat) * (u.width : Int)) > 2 * (u.width : Int) then
+          (x : Int) - (1 : Nat) * (u.width : Int) - 2 * (u.width : Int)
+        else if 2 * ((x : Int) - (1 : Nat) * (u.width : Int)) < -(2 * (u.width : Int)) then
+          (x : Int) - (1 : Nat) * (u.width : Int) + 2 * (u.width : Int)
+        else (x : Int) - (1 : Nat) * (u.width : Int)) = (x : Int) - (u.width : Int) := by
+        split
+        · omega
+        · split <;> omega
+      rw [hlo_eq]
+      have hneg : (x : Int) - (u.width : Int) < 0 := by omega
+      simp only [hneg, ↓reduceIte]
+      decide
+    · unfold stepLo1D
+      have hpos : 0 < r.val := by omega
+      simp only [hpos, ↓reduceDIte, Option.some.injEq]
+      exact Fin.ext (by dsimp; omega)
+    · unfold stepHi1D
+      have hnot : ¬ (r.val + 1 < 2) := by omega
+      simp only [hnot, ↓reduceDIte, ↓reduceIte, Option.some.injEq]
+      exact Fin.ext (by dsimp; omega)
+
 end UniformPeriodicAxis
+
+/-! ## 10. Exact `comm.rs` Protocol Equivalence & Combined Corollaries -/
+
+/-- Exact single-axis exchange protocol from `crates/soil_core/src/comm.rs`:
+    1. If `decomp[dim] == 1`, skip the axis (identity).
+    2. If `lo_proc == hi_proc` (periodic 2-rank same-neighbor), aggregate `lo` and `hi`
+       buffers into one payload (`exchange_same_neighbor`) and unpack both.
+    3. Otherwise pack `lo` and `hi` simultaneously and run the two directional swaps. -/
+def exchangeAxisComm (g : ProcGrid) (a : Axis) (target : P → GridPos g)
+    (st : DistState g P) : DistState g P :=
+  if g.dim a = 1 then
+    st
+  else
+    fun r =>
+      let kept := (st r).filter (fun p =>
+        !isOutgoing g a .lo target r p && !isOutgoing g a .hi target r p)
+      match stepLo g a r, stepHi g a r with
+      | some lo, some hi =>
+        if lo = hi then
+          -- `exchange_same_neighbor`: receive aggregated `[lo | hi]` from `lo` (= `hi`)
+          kept ++ (faceOutgoing g a .lo target st lo ++ faceOutgoing g a .hi target st lo)
+        else
+          kept ++ faceOutgoing g a .lo target st hi ++ faceOutgoing g a .hi target st lo
+      | some lo, none =>
+        kept ++ [] ++ faceOutgoing g a .hi target st lo
+      | none, some hi =>
+        kept ++ faceOutgoing g a .lo target st hi ++ []
+      | none, none =>
+        kept ++ [] ++ []
+
+/-- Exact 3-axis 6-face exchange protocol from `crates/soil_core/src/comm.rs`. -/
+def exchange6FaceComm (g : ProcGrid) (target : P → GridPos g)
+    (st : DistState g P) : DistState g P :=
+  exchangeAxisComm g .z target (exchangeAxisComm g .y target (exchangeAxisComm g .x target st))
+
+/-- Multi-hop sweep using the exact `comm.rs` protocol. -/
+def exchangeMultiHopComm (g : ProcGrid) (target : P → GridPos g) :
+    Nat → DistState g P → DistState g P
+  | 0, st => st
+  | k + 1, st => exchange6FaceComm g target (exchangeMultiHopComm g target k st)
+
+/-- On a singleton axis (`g.dim a = 1`), single-face exchange is the identity. -/
+theorem exchangeFace_eq_id_of_dim_eq_one (g : ProcGrid) (a : Axis) (f : Face)
+    (h1 : g.dim a = 1) (target : P → GridPos g) (st : DistState g P) :
+    exchangeFace g a f target st = st := by
+  funext r
+  have hkeep : ∀ (r' : GridPos g) (p : P),
+      classify1D (g.dim a) (g.periodic a) (r'.coord a) ((target p).coord a) = .keep := by
+    intro r' p
+    have heq : r'.coord a = (target p).coord a := by
+      apply Fin.ext
+      have h1' := (r'.coord a).isLt
+      have h2' := ((target p).coord a).isLt
+      omega
+    rw [heq, classify1D_self]
+  unfold exchangeFace faceStayed faceIncoming faceOutgoing
+  have hstayed : (st r).filter (fun p => !isOutgoing g a f target r p) = st r := by
+    rw [List.filter_eq_self]
+    intro p _
+    unfold isOutgoing
+    rw [hkeep r p]
+    cases f <;> simp [Face.toDir]
+  have hinc : (match recvNeighbor g a f r with
+      | some src => (st src).filter (isOutgoing g a f target src)
+      | none => []) = [] := by
+    cases recvNeighbor g a f r with
+    | none => rfl
+    | some src =>
+      rw [List.filter_eq_nil_iff]
+      intro p _
+      unfold isOutgoing
+      rw [hkeep src p]
+      cases f <;> simp [Face.toDir]
+  rw [hstayed, hinc, List.append_nil]
+
+/-- `exchangeAxisSimultaneous` is pointwise equal to `exchangeAxis`. -/
+theorem exchangeAxis_eq_simultaneous (g : ProcGrid) (a : Axis)
+    (target : P → GridPos g) (st : DistState g P) :
+    exchangeAxis g a target st = exchangeAxisSimultaneous g a target st := by
+  funext r
+  have hno_hi_on_lo_inc : ∀ r' p, p ∈ faceIncoming g a .lo target st r' →
+      isOutgoing g a .hi target r' p = false := by
+    intro r' p hmem
+    unfold faceIncoming at hmem
+    cases hrecv : recvNeighbor g a .lo r' with
+    | none => simp [hrecv] at hmem
+    | some src =>
+      simp only [hrecv] at hmem
+      unfold faceOutgoing at hmem
+      rw [List.mem_filter] at hmem
+      unfold isOutgoing at hmem ⊢
+      have hcls : classify1D (g.dim a) (g.periodic a) (src.coord a) ((target p).coord a) = .lo := by
+        have := hmem.2
+        simp only [Bool.and_eq_true, Face.toDir] at this
+        exact of_decide_eq_true this.2
+      have hstep : stepLo g a src = some r' :=
+        (sendNeighbor_eq_some_iff_recvNeighbor_eq_some g a .lo src r').mpr hrecv
+      unfold stepLo at hstep
+      cases hstep1 : stepLo1D (g.dim a) (g.dim_pos a) (g.periodic a) (src.coord a) with
+      | none => simp [hstep1] at hstep
+      | some j =>
+        simp only [hstep1, Option.map_some, Option.some.injEq] at hstep
+        subst hstep
+        rw [GridPos.coord_setCoord_same]
+        have hne := classify1D_after_lo_ne_hi (g.dim a) (g.dim_pos a) (g.periodic a)
+          (src.coord a) ((target p).coord a) j hcls hstep1
+        simp [Face.toDir, hne]
+  have hlo_hi_disj : ∀ r' p,
+      isOutgoing g a .lo target r' p = true → isOutgoing g a .hi target r' p = false := by
+    intro r' p hlo
+    unfold isOutgoing at hlo ⊢
+    simp only [Bool.and_eq_true, Face.toDir] at hlo
+    have hcls : classify1D (g.dim a) (g.periodic a) (r'.coord a) ((target p).coord a) = .lo :=
+      of_decide_eq_true hlo.2
+    simp [Face.toDir, hcls]
+  have hstayed : faceStayed g a .hi target (exchangeFace g a .lo target st) r =
+      (st r).filter (fun p => !isOutgoing g a .lo target r p && !isOutgoing g a .hi target r p) ++
+      faceIncoming g a .lo target st r := by
+    unfold faceStayed exchangeFace faceStayed
+    rw [List.filter_append, List.filter_filter]
+    congr 1
+    · apply List.filter_congr
+      intro p _
+      cases isOutgoing g a .lo target r p <;> cases isOutgoing g a .hi target r p <;> rfl
+    · rw [List.filter_eq_self]
+      intro p hp
+      simp [hno_hi_on_lo_inc r p hp]
+  have hincoming : faceIncoming g a .hi target (exchangeFace g a .lo target st) r =
+      faceIncoming g a .hi target st r := by
+    unfold faceIncoming
+    cases hrecv : recvNeighbor g a .hi r with
+    | none => rfl
+    | some src =>
+      dsimp only
+      unfold faceOutgoing exchangeFace faceStayed
+      rw [List.filter_append, List.filter_filter]
+      have h1 : (faceIncoming g a .lo target st src).filter (isOutgoing g a .hi target src) = [] := by
+        rw [List.filter_eq_nil_iff]
+        intro p hp
+        simp [hno_hi_on_lo_inc src p hp]
+      rw [h1, List.append_nil]
+      apply List.filter_congr
+      intro p _
+      by_cases hhi : isOutgoing g a .hi target src p = true
+      · have hnotlo : isOutgoing g a .lo target src p = false := by
+          cases hlo : isOutgoing g a .lo target src p
+          · rfl
+          · exfalso; have := hlo_hi_disj src p hlo; rw [hhi] at this; cases this
+        simp [hhi, hnotlo]
+      · simp at hhi
+        simp [hhi]
+  change faceStayed g a .hi target (exchangeFace g a .lo target st) r ++
+    faceIncoming g a .hi target (exchangeFace g a .lo target st) r = _
+  rw [hstayed, hincoming]
+  rfl
+
+/-- Exact equality between `comm.rs`'s `exchangeAxisComm` (including `decomp == 1` skip
+    and `exchange_same_neighbor` aggregation) and `exchangeAxis`. -/
+theorem exchangeAxisComm_eq_exchangeAxis (g : ProcGrid) (a : Axis)
+    (target : P → GridPos g) (st : DistState g P) :
+    exchangeAxisComm g a target st = exchangeAxis g a target st := by
+  unfold exchangeAxisComm
+  by_cases h1 : g.dim a = 1
+  · simp only [h1, ↓reduceIte]
+    unfold exchangeAxis
+    rw [exchangeFace_eq_id_of_dim_eq_one g a .lo h1,
+        exchangeFace_eq_id_of_dim_eq_one g a .hi h1]
+  · simp only [h1, ↓reduceIte]
+    rw [exchangeAxis_eq_simultaneous]
+    funext r
+    unfold exchangeAxisSimultaneous faceIncoming recvNeighbor
+    cases hlo : stepLo g a r <;> cases hhi : stepHi g a r
+    · simp
+    · simp
+    · simp
+    · rename_i lo hi
+      by_cases heq : lo = hi
+      · subst heq; simp [List.append_assoc]
+      · simp [heq]
+
+/-- Exact equality between `comm.rs`'s 6-face loop (`exchange6FaceComm`) and `exchange6Face`. -/
+theorem exchange6FaceComm_eq_exchange6Face (g : ProcGrid)
+    (target : P → GridPos g) (st : DistState g P) :
+    exchange6FaceComm g target st = exchange6Face g target st := by
+  unfold exchange6FaceComm exchange6Face
+  rw [exchangeAxisComm_eq_exchangeAxis,
+      exchangeAxisComm_eq_exchangeAxis,
+      exchangeAxisComm_eq_exchangeAxis]
+
+/-- Exact equality between `comm.rs`'s multi-hop loop (`exchangeMultiHopComm`) and `exchangeMultiHop`. -/
+theorem exchangeMultiHopComm_eq_exchangeMultiHop (g : ProcGrid)
+    (target : P → GridPos g) (k : Nat) (st : DistState g P) :
+    exchangeMultiHopComm g target k st = exchangeMultiHop g target k st := by
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    simp only [exchangeMultiHopComm, exchangeMultiHop, ih, exchange6FaceComm_eq_exchange6Face]
+
+/-- Zero lost particles under 6-face exchange. -/
+theorem no_lost_particles_exchange6Face (g : ProcGrid) [DecidableEq P]
+    (target : P → GridPos g) (st : DistState g P) (p : P)
+    (hp : p ∈ allParticles g st) :
+    p ∈ allParticles g (exchange6Face g target st) :=
+  (allParticles_perm_exchange6Face g target st).mem_iff.mpr hp
+
+/-- Zero duplicated particles under 6-face exchange. -/
+theorem no_duplicated_particles_exchange6Face (g : ProcGrid) [DecidableEq P]
+    (target : P → GridPos g) (st : DistState g P)
+    (hnd : (allParticles g st).Nodup) :
+    (allParticles g (exchange6Face g target st)).Nodup :=
+  (allParticles_perm_exchange6Face g target st).nodup_iff.mpr hnd
+
+/-- Zero lost particles under multi-hop exchange. -/
+theorem no_lost_particles_exchangeMultiHop (g : ProcGrid) [DecidableEq P]
+    (target : P → GridPos g) (k : Nat) (st : DistState g P) (p : P)
+    (hp : p ∈ allParticles g st) :
+    p ∈ allParticles g (exchangeMultiHop g target k st) :=
+  (allParticles_perm_exchangeMultiHop g target k st).mem_iff.mpr hp
+
+/-- Zero duplicated particles under multi-hop exchange. -/
+theorem no_duplicated_particles_exchangeMultiHop (g : ProcGrid) [DecidableEq P]
+    (target : P → GridPos g) (k : Nat) (st : DistState g P)
+    (hnd : (allParticles g st).Nodup) :
+    (allParticles g (exchangeMultiHop g target k st)).Nodup :=
+  (allParticles_perm_exchangeMultiHop g target k st).nodup_iff.mpr hnd
+
+/-- Combined end-to-end theorem: if particle `p` has a unique owner initially, then
+    after `k ≥ max(Px, Py, Pz)` sweeps of `exchangeMultiHopComm`, `target p` is the
+    unique rank owning `p` (count 1 on `target p`, count 0 on all other ranks). -/
+theorem uniqueOwner_target_exchangeMultiHopComm (g : ProcGrid) [DecidableEq P]
+    (target : P → GridPos g) (st : DistState g P) (p : P)
+    (hu : UniqueOwner g st p) {k : Nat} (hk : g.maxDim ≤ k) :
+    let st' := exchangeMultiHopComm g target k st
+    (st' (target p)).count p = 1 ∧ ∀ r' : GridPos g, r' ≠ target p → (st' r').count p = 0 := by
+  dsimp only
+  rw [exchangeMultiHopComm_eq_exchangeMultiHop]
+  have hu' := uniqueOwner_exchangeMultiHop g target k st p hu
+  have hex := exchangeMultiHop_converges g target st hk
+  rcases hu' with ⟨r, hr1, hrest⟩
+  have hmem : p ∈ exchangeMultiHop g target k st r :=
+    List.count_pos_iff.mp (by omega)
+  have hreq : r = target p := hex r p hmem
+  subst hreq
+  exact ⟨hr1, hrest⟩
+
+/-- Combined end-to-end single-hop theorem: if particle `p` has a unique owner initially
+    and every particle lies within `|dx|, |dy|, |dz| ≤ 1` of its target owner, then
+    after a single `exchange6FaceComm`, `target p` is the unique rank owning `p`. -/
+theorem uniqueOwner_target_exchange6FaceComm_single_hop (g : ProcGrid) [DecidableEq P]
+    (target : P → GridPos g) (st : DistState g P) (p : P)
+    (hu : UniqueOwner g st p)
+    (h1hop : ∀ r q, q ∈ st r →
+      ∃ dx dy dz : Int,
+        (-1 ≤ dx ∧ dx ≤ 1) ∧ (-1 ≤ dy ∧ dy ≤ 1) ∧ (-1 ≤ dz ∧ dz ≤ 1) ∧
+        AtGridOffset1D g.px g.periodicX r.x (target q).x dx ∧
+        AtGridOffset1D g.py g.periodicY r.y (target q).y dy ∧
+        AtGridOffset1D g.pz g.periodicZ r.z (target q).z dz) :
+    let st' := exchange6FaceComm g target st
+    (st' (target p)).count p = 1 ∧ ∀ r' : GridPos g, r' ≠ target p → (st' r').count p = 0 := by
+  dsimp only
+  rw [exchange6FaceComm_eq_exchange6Face]
+  have hu' := uniqueOwner_exchange6Face g target st p hu
+  have hex := exchange6Face_single_hop_correct g target st h1hop
+  rcases hu' with ⟨r, hr1, hrest⟩
+  have hmem : p ∈ exchange6Face g target st r :=
+    List.count_pos_iff.mp (by omega)
+  have hreq : r = target p := hex r p hmem
+  subst hreq
+  exact ⟨hr1, hrest⟩
+
+/-! ## 11. 3D Domain Decomposition & PBC End-to-End Bridge -/
+
+/-- Per-axis domain geometry: uniform periodic box when `per = true`,
+    monotone split planes when `per = false`. -/
+def AxisDecomp (n : Nat) (hn : 0 < n) : Bool → Type
+  | true => UniformPeriodicAxis n hn
+  | false => MonotonePlanes n hn
+
+/-- Compute the owning rank along a non-periodic axis from monotone planes (clamped to
+    the boundary rank if out-of-box; exact for all in-box coordinates `[plane 0, plane n)`). -/
+def MonotonePlanes.ownerOf {n : Nat} {hn : 0 < n} (mp : MonotonePlanes n hn) (x : Int) : Fin n :=
+  let rec go : (k : Nat) → k < n → Fin n
+    | 0, h => ⟨0, h⟩
+    | k + 1, h =>
+      if mp.plane ⟨k + 1, by omega⟩ ≤ x then ⟨k + 1, h⟩
+      else go k (by omega)
+  go (n - 1) (by omega)
+
+theorem MonotonePlanes.ownerOf_owns {n : Nat} {hn : 0 < n} (mp : MonotonePlanes n hn)
+    (x : Int) (hlo : mp.plane ⟨0, by omega⟩ ≤ x) (hhi : x < mp.plane ⟨n, by omega⟩) :
+    mp.owns (mp.ownerOf x) x := by
+  suffices h : ∀ (k : Nat) (hk : k < n), x < mp.plane ⟨k + 1, by omega⟩ →
+      mp.owns (MonotonePlanes.ownerOf.go mp x k hk) x by
+    exact h (n - 1) (by omega) (by
+      have : n - 1 + 1 = n := by omega
+      simpa [this] using hhi)
+  intro k
+  induction k with
+  | zero =>
+    intro hk hlt
+    exact ⟨hlo, hlt⟩
+  | succ k ih =>
+    intro hk hlt
+    unfold MonotonePlanes.ownerOf.go
+    by_cases hge : mp.plane ⟨k + 1, by omega⟩ ≤ x
+    · simp only [hge, ↓reduceIte]
+      exact ⟨hge, hlt⟩
+    · simp only [hge, ↓reduceIte]
+      exact ih (by omega) (by omega)
+
+/-- Owning rank along an axis (periodic via `pbcWrap`, non-periodic via `MonotonePlanes`). -/
+def axisOwner {n : Nat} {hn : 0 < n} : (per : Bool) → AxisDecomp n hn per → Int → Fin n
+  | true, u, x => u.ownerOf x
+  | false, mp, x => mp.ownerOf x
+
+/-- 3D domain decomposition matching `Domain` in `crates/soil_core/src/domain.rs`. -/
+structure DomainDecomp3D (g : ProcGrid) where
+  dx : AxisDecomp g.px g.hpx g.periodicX
+  dy : AxisDecomp g.py g.hpy g.periodicY
+  dz : AxisDecomp g.pz g.hpz g.periodicZ
+
+/-- Target owning rank in `GridPos g` for a 3D coordinate `(x, y, z)` after PBC. -/
+def DomainDecomp3D.ownerOf {g : ProcGrid} (d : DomainDecomp3D g) (pos : Int × Int × Int) : GridPos g :=
+  { x := axisOwner g.periodicX d.dx pos.1
+    y := axisOwner g.periodicY d.dy pos.2.1
+    z := axisOwner g.periodicZ d.dz pos.2.2 }
+
+/-- End-to-end 3D geometric multi-hop exchange: for any particle type with 3D coordinates,
+    `exchangeMultiHopComm` preserves the global particle multiset, preserves unique
+    ownership, converges to exact geometric ownership in at most `max(Px, Py, Pz)` sweeps,
+    and remains fixed thereafter. -/
+theorem exchangeMultiHopComm_geometric_3D (g : ProcGrid) [DecidableEq P]
+    (d : DomainDecomp3D g) (pos : P → Int × Int × Int) (st : DistState g P)
+    {k : Nat} (hk : g.maxDim ≤ k) :
+    let target := fun p => d.ownerOf (pos p)
+    let st' := exchangeMultiHopComm g target k st
+    (allParticles g st').Perm (allParticles g st) ∧
+    totalParticles g st' = totalParticles g st ∧
+    ExactOwnership g target st' ∧
+    (∀ m, exchangeMultiHopComm g target (k + m) st = st') := by
+  dsimp only
+  rw [exchangeMultiHopComm_eq_exchangeMultiHop]
+  refine ⟨allParticles_perm_exchangeMultiHop g _ k st,
+          totalParticles_exchangeMultiHop g _ k st,
+          exchangeMultiHop_converges g _ st hk,
+          fun m => by
+            rw [exchangeMultiHopComm_eq_exchangeMultiHop]
+            exact exchangeMultiHop_fixed_after_maxDim g _ st hk m⟩
 
 end SoilProof.Exchange

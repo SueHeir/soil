@@ -1,4 +1,7 @@
-use std::{fs, fs::File, io::Write};
+use std::{
+    fs::{self, File},
+    io::{BufWriter, Write},
+};
 
 use grass_scheduler::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -6,54 +9,35 @@ use soil_core::{Atom, AtomDataRegistry, CommResource, Input, RunConfig, RunState
 
 use crate::DumpRegistry;
 
-// ── VTP config ──────────────────────────────────────────────────────────────
-
-/// TOML `[vtp]` — ParaView `.vtp` visualization output settings.
-///
-/// # TOML Fields
-///
-/// | Field      | Type    | Default | Description                              |
-/// |------------|---------|---------|------------------------------------------|
-/// | `interval` | `usize` | `0`    | Write VTP every N steps (0 = disabled)   |
-///
-/// VTP files are written to `{output_dir}/vtp/{step}CYCLE_{rank}RANK.vtp` and
-/// include particle positions, radii, velocity magnitudes, ghost flags, and any
-/// fields registered via [`DumpRegistry`].
+/// TOML `[vtp]` configuration for ParaView `.vtp` output.
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct VtpConfig {
-    /// Write VTP every N steps (0 = disabled).
+    /// Write VTP every N steps (`0` disables output).
     #[serde(default)]
     pub interval: usize,
 }
 
-// ── VTP output ──────────────────────────────────────────────────────────────
-
-/// Write a single VTP `<DataArray>` element with per-point scalar data.
 fn write_vtp_data_array(
-    file: &mut File,
+    w: &mut impl Write,
     vtp_type: &str,
     name: &str,
     n: usize,
     value_fn: impl Fn(usize) -> String,
 ) -> std::io::Result<()> {
     writeln!(
-        file,
+        w,
         "<DataArray type=\"{}\" Name=\"{}\" format=\"ascii\">",
         vtp_type, name
     )?;
     for i in 0..n {
-        writeln!(file, "{}", value_fn(i))?;
+        writeln!(w, "{}", value_fn(i))?;
     }
-    write!(file, "</DataArray>")?;
+    writeln!(w, "</DataArray>")?;
     Ok(())
 }
 
-/// Write ParaView VTP output at the configured interval.
-///
-/// Each MPI rank writes its own `.vtp` file containing local + ghost atoms.
-/// Output includes positions, radii, velocity magnitude, ghost flags, and any
-/// fields registered via [`DumpRegistry`].
+/// Write per-rank ParaView `.vtp` files at the configured interval.
 #[allow(clippy::too_many_arguments)]
 pub fn print_vtp(
     atoms: Res<Atom>,
@@ -73,7 +57,7 @@ pub fn print_vtp(
         .overrides
         .get("vtp_interval")
         .and_then(|v| v.as_integer())
-        .map(|i| i as usize)
+        .and_then(|i| usize::try_from(i).ok())
         .unwrap_or(vtp_config.interval);
     if interval == 0 || !count.is_multiple_of(interval) {
         return;
@@ -83,7 +67,6 @@ pub fn print_vtp(
     }
 }
 
-/// Inner VTP write logic, separated for error handling via `?`.
 fn print_vtp_inner(
     atoms: &Atom,
     registry: &AtomDataRegistry,
@@ -98,40 +81,40 @@ fn print_vtp_inner(
     };
     let filename = format!("{}/{}CYCLE_{}RANK.vtp", base_dir, count, rank);
     fs::create_dir_all(&base_dir)?;
-    let mut file = File::create(&filename)?;
+    let mut w = BufWriter::new(File::create(&filename)?);
 
     let n = atoms.len();
     let nlocal = atoms.nlocal() as usize;
 
-    // XML header and PolyData opening
-    write!(&mut file, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<VTKFile type=\"PolyData\" version=\"0.1\" byte_order=\"LittleEndian\">\n<PolyData>\n")?;
-    writeln!(&mut file, "<Piece NumberOfPoints=\"{}\">", n)?;
-
-    // Points (positions)
     write!(
-        &mut file,
+        w,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<VTKFile type=\"PolyData\" version=\"0.1\" byte_order=\"LittleEndian\">\n<PolyData>\n"
+    )?;
+    writeln!(w, "<Piece NumberOfPoints=\"{}\">", n)?;
+
+    writeln!(
+        w,
         "<Points><DataArray type=\"Float32\" NumberOfComponents=\"3\" format=\"ascii\">"
     )?;
     for i in 0..n {
         writeln!(
-            &mut file,
+            w,
             "{} {} {}",
             atoms.pos[i][0], atoms.pos[i][1], atoms.pos[i][2]
         )?;
     }
-    write!(&mut file, "</DataArray>\n</Points>\n")?;
+    write!(w, "</DataArray>\n</Points>\n")?;
 
-    // Per-point data arrays
-    writeln!(&mut file, "<PointData Scalars=\"\" Vectors=\"\">")?;
-    write_vtp_data_array(&mut file, "Float32", "Radius", n, |i| {
+    writeln!(w, "<PointData Scalars=\"\" Vectors=\"\">")?;
+    write_vtp_data_array(&mut w, "Float32", "Radius", n, |i| {
         format!("{}", atoms.cutoff_radius[i])
     })?;
-    write_vtp_data_array(&mut file, "Float32", "Vel_Mag", n, |i| {
+    write_vtp_data_array(&mut w, "Float32", "Vel_Mag", n, |i| {
         let vmag =
             (atoms.vel[i][0].powi(2) + atoms.vel[i][1].powi(2) + atoms.vel[i][2].powi(2)).sqrt();
         format!("{vmag}")
     })?;
-    write_vtp_data_array(&mut file, "Int32", "IsGhost", n, |i| {
+    write_vtp_data_array(&mut w, "Int32", "IsGhost", n, |i| {
         if i >= nlocal {
             "1".to_string()
         } else {
@@ -139,10 +122,9 @@ fn print_vtp_inner(
         }
     })?;
 
-    // Registered scalar callbacks
     for (name, f) in dump_reg.scalar_fns.borrow().iter() {
         let data = f(atoms, registry);
-        write_vtp_data_array(&mut file, "Float32", name, n, |i| {
+        write_vtp_data_array(&mut w, "Float32", name, n, |i| {
             if i < data.len() {
                 format!("{}", data[i])
             } else {
@@ -151,27 +133,23 @@ fn print_vtp_inner(
         })?;
     }
 
-    // Registered vector callbacks
     for (name, f) in dump_reg.vector_fns.borrow().iter() {
         let data = f(atoms, registry);
         writeln!(
-            &mut file,
+            w,
             "<DataArray type=\"Float32\" Name=\"{}\" NumberOfComponents=\"3\" format=\"ascii\">",
             name
         )?;
         for i in 0..n {
             if i < data.len() {
-                writeln!(&mut file, "{} {} {}", data[i][0], data[i][1], data[i][2])?;
+                writeln!(w, "{} {} {}", data[i][0], data[i][1], data[i][2])?;
             } else {
-                writeln!(&mut file, "0 0 0")?;
+                writeln!(w, "0 0 0")?;
             }
         }
-        write!(&mut file, "</DataArray>")?;
+        writeln!(w, "</DataArray>")?;
     }
 
-    write!(
-        &mut file,
-        "</PointData>\n</Piece>\n</PolyData>\n</VTKFile>\n"
-    )?;
+    write!(w, "</PointData>\n</Piece>\n</PolyData>\n</VTKFile>\n")?;
     Ok(())
 }

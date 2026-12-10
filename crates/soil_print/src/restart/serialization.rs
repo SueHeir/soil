@@ -1,16 +1,13 @@
-use std::{fs::File, io::BufWriter};
+use std::{
+    fs::{self, File},
+    io::BufWriter,
+};
 
 use serde::{Deserialize, Serialize};
-use soil_core::{Atom, AtomDataRegistry};
+use soil_core::{Accum, Atom, AtomDataRegistry, LocalAtomRows, Real};
 
 use super::RestartConfig;
 
-/// Serializable snapshot of all atom state for restart files.
-///
-/// Positions, velocities, and forces are stored as separate x/y/z vectors for
-/// serialization compatibility. Legacy rotational fields (`omega_*`, `torque_*`,
-/// etc.) are kept for backwards compatibility with old restart files but are no
-/// longer written — rotational data now lives in `atom_data_buffers` via `AtomData`.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RestartData {
     pub(crate) natoms: u64,
@@ -30,7 +27,7 @@ pub(crate) struct RestartData {
     pub(crate) mass: Vec<f64>,
     pub(crate) cutoff_radius: Vec<f64>,
     pub(crate) atom_data_buffers: Vec<Vec<f64>>,
-    // Legacy fields for backwards compatibility with old restart files.
+    // Retained as empty serde defaults so older bincode/JSON checkpoints still deserialize.
     #[serde(default)]
     pub(crate) omega_x: Vec<f64>,
     #[serde(default)]
@@ -54,9 +51,7 @@ pub(crate) struct RestartData {
 }
 
 impl RestartData {
-    /// Build a `RestartData` snapshot from the current atom state.
-    ///
-    /// Only local atoms (indices `0..nlocal`) are included; ghost atoms are excluded.
+    #[allow(clippy::useless_conversion)]
     pub(crate) fn from_atoms(atoms: &Atom, registry: &AtomDataRegistry, step: usize) -> Self {
         let nlocal = atoms.nlocal() as usize;
         RestartData {
@@ -65,24 +60,48 @@ impl RestartData {
             dt: atoms.dt,
             tag: atoms.tag[..nlocal].to_vec(),
             atom_type: atoms.atom_type[..nlocal].to_vec(),
-            // Restart files keep an f64 wire format regardless of build precision,
-            // so an f32 run can round-trip / restart from an f64 checkpoint losslessly.
-            pos_x: atoms.pos[..nlocal].iter().map(|p| p[0] as f64).collect(),
-            pos_y: atoms.pos[..nlocal].iter().map(|p| p[1] as f64).collect(),
-            pos_z: atoms.pos[..nlocal].iter().map(|p| p[2] as f64).collect(),
-            vel_x: atoms.vel[..nlocal].iter().map(|v| v[0] as f64).collect(),
-            vel_y: atoms.vel[..nlocal].iter().map(|v| v[1] as f64).collect(),
-            vel_z: atoms.vel[..nlocal].iter().map(|v| v[2] as f64).collect(),
-            force_x: atoms.force[..nlocal].iter().map(|v| v[0] as f64).collect(),
-            force_y: atoms.force[..nlocal].iter().map(|v| v[1] as f64).collect(),
-            force_z: atoms.force[..nlocal].iter().map(|v| v[2] as f64).collect(),
-            mass: atoms.mass[..nlocal].iter().map(|&m| m as f64).collect(),
+            pos_x: atoms.pos[..nlocal]
+                .iter()
+                .map(|p| f64::from(p[0]))
+                .collect(),
+            pos_y: atoms.pos[..nlocal]
+                .iter()
+                .map(|p| f64::from(p[1]))
+                .collect(),
+            pos_z: atoms.pos[..nlocal]
+                .iter()
+                .map(|p| f64::from(p[2]))
+                .collect(),
+            vel_x: atoms.vel[..nlocal]
+                .iter()
+                .map(|v| f64::from(v[0]))
+                .collect(),
+            vel_y: atoms.vel[..nlocal]
+                .iter()
+                .map(|v| f64::from(v[1]))
+                .collect(),
+            vel_z: atoms.vel[..nlocal]
+                .iter()
+                .map(|v| f64::from(v[2]))
+                .collect(),
+            force_x: atoms.force[..nlocal]
+                .iter()
+                .map(|v| f64::from(v[0]))
+                .collect(),
+            force_y: atoms.force[..nlocal]
+                .iter()
+                .map(|v| f64::from(v[1]))
+                .collect(),
+            force_z: atoms.force[..nlocal]
+                .iter()
+                .map(|v| f64::from(v[2]))
+                .collect(),
+            mass: atoms.mass[..nlocal].iter().map(|&m| f64::from(m)).collect(),
             cutoff_radius: atoms.cutoff_radius[..nlocal]
                 .iter()
-                .map(|&r| r as f64)
+                .map(|&r| f64::from(r))
                 .collect(),
             atom_data_buffers: registry.pack_all_for_restart(nlocal),
-            // Legacy fields left empty — rotational data now in atom_data_buffers via DemAtom.
             omega_x: Vec::new(),
             omega_y: Vec::new(),
             omega_z: Vec::new(),
@@ -95,9 +114,39 @@ impl RestartData {
             quaternion: Vec::new(),
         }
     }
+
+    #[allow(clippy::unnecessary_cast)]
+    pub(crate) fn to_local_atom_rows(&self) -> LocalAtomRows {
+        LocalAtomRows {
+            tag: self.tag.clone(),
+            atom_type: self.atom_type.clone(),
+            pos: self
+                .pos_x
+                .iter()
+                .zip(&self.pos_y)
+                .zip(&self.pos_z)
+                .map(|((&x, &y), &z)| [x as Real, y as Real, z as Real])
+                .collect(),
+            vel: self
+                .vel_x
+                .iter()
+                .zip(&self.vel_y)
+                .zip(&self.vel_z)
+                .map(|((&x, &y), &z)| [x as Real, y as Real, z as Real])
+                .collect(),
+            force: self
+                .force_x
+                .iter()
+                .zip(&self.force_y)
+                .zip(&self.force_z)
+                .map(|((&x, &y), &z)| [x as Accum, y as Accum, z as Accum])
+                .collect(),
+            mass: self.mass.iter().map(|&m| m as Real).collect(),
+            cutoff_radius: self.cutoff_radius.iter().map(|&r| r as Real).collect(),
+        }
+    }
 }
 
-/// Serialize restart data to disk in the configured format (bincode or JSON).
 pub(crate) fn write_restart_inner(
     data: &RestartData,
     base_dir: &str,
@@ -105,6 +154,7 @@ pub(crate) fn write_restart_inner(
     rank: i32,
     restart_config: &RestartConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    fs::create_dir_all(base_dir)?;
     match restart_config.format.as_str() {
         "json" => {
             let filename = format!("{}/restart_{}_rank{}.json", base_dir, step, rank);

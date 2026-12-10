@@ -1,23 +1,18 @@
 use std::{
+    fmt::Write as _,
     fs::File,
     io::{BufWriter, Write},
 };
 
 use crate::registry::DumpFrame;
 
-// Registered by `PrintPlugin::build` via the same public `register_format` API
-// that plugins use, so core's formats and plugin formats are peers. All operate
-// on a `DumpFrame`, so they are agnostic to per-rank vs. gathered output.
-
-/// Append registered scalar/vector/ghost column NAMES with the given separator
-/// and per-vector-component suffixes — shared by the text and LAMMPS headers.
 fn append_column_names(header: &mut String, frame: &DumpFrame, sep: char) {
     for (name, _) in &frame.scalars {
         header.push(sep);
         header.push_str(name);
     }
     for (name, _) in &frame.vectors {
-        header.push_str(&format!("{sep}{name}_x{sep}{name}_y{sep}{name}_z"));
+        let _ = write!(header, "{sep}{name}_x{sep}{name}_y{sep}{name}_z");
     }
     if frame.is_ghost.is_some() {
         header.push(sep);
@@ -25,7 +20,6 @@ fn append_column_names(header: &mut String, frame: &DumpFrame, sep: char) {
     }
 }
 
-/// Text/CSV dump: one row per atom, header line of column names.
 pub(crate) fn write_dump_text(frame: &DumpFrame) -> std::io::Result<()> {
     let mut w = BufWriter::new(File::create(format!("{}.csv", frame.path_stem))?);
 
@@ -64,8 +58,6 @@ pub(crate) fn write_dump_text(frame: &DumpFrame) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Binary dump: little-endian u32 count, then packed per-atom records
-/// (`tag`/`type` as `u32`, everything else `f64`; IsGhost as a trailing `u8`).
 pub(crate) fn write_dump_binary(frame: &DumpFrame) -> std::io::Result<()> {
     let mut w = BufWriter::new(File::create(format!("{}.bin", frame.path_stem))?);
 
@@ -73,22 +65,22 @@ pub(crate) fn write_dump_binary(frame: &DumpFrame) -> std::io::Result<()> {
     for i in 0..frame.n() {
         w.write_all(&(frame.tag[i] as u32).to_le_bytes())?;
         w.write_all(&(frame.atom_type[i] as u32).to_le_bytes())?;
-        for c in 0..3 {
-            w.write_all(&frame.pos[i][c].to_le_bytes())?;
+        for v in frame.pos[i] {
+            w.write_all(&v.to_le_bytes())?;
         }
-        for c in 0..3 {
-            w.write_all(&frame.vel[i][c].to_le_bytes())?;
+        for v in frame.vel[i] {
+            w.write_all(&v.to_le_bytes())?;
         }
-        for c in 0..3 {
-            w.write_all(&frame.force[i][c].to_le_bytes())?;
+        for v in frame.force[i] {
+            w.write_all(&v.to_le_bytes())?;
         }
         w.write_all(&frame.radius[i].to_le_bytes())?;
         for (_, data) in &frame.scalars {
             w.write_all(&data[i].to_le_bytes())?;
         }
         for (_, data) in &frame.vectors {
-            for c in 0..3 {
-                w.write_all(&data[i][c].to_le_bytes())?;
+            for v in data[i] {
+                w.write_all(&v.to_le_bytes())?;
             }
         }
         if let Some(g) = &frame.is_ghost {
@@ -98,13 +90,9 @@ pub(crate) fn write_dump_binary(frame: &DumpFrame) -> std::io::Result<()> {
     Ok(())
 }
 
-/// LAMMPS dump (`.lammpstrj`) — OVITO reads this natively: `radius` renders
-/// spheres, `type` colors by species, and registered scalar/vector columns
-/// (e.g. a `mode` flag) become per-particle properties you can color by.
 pub(crate) fn write_dump_lammps(frame: &DumpFrame) -> std::io::Result<()> {
     let mut w = BufWriter::new(File::create(format!("{}.lammpstrj", frame.path_stem))?);
 
-    // Global box bounds (same on every rank). Periodic -> "pp", else "ff".
     let bx = &frame.box_info;
     let tok = |d: usize| if bx.periodic[d] { "pp" } else { "ff" };
     writeln!(w, "ITEM: TIMESTEP")?;

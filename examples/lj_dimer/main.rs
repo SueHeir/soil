@@ -3,8 +3,8 @@
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 use soil_core::{
-    register_atom_data, Atom, AtomData, AtomDataRegistry, AtomPlugin, CommunicationPlugin, Config,
-    Domain, DomainPlugin, Neighbor, NeighborPlugin, ParticleSimScheduleSet,
+    register_atom_data, Atom, AtomDataRegistry, AtomPlugin, CommunicationPlugin, Config, Domain,
+    DomainPlugin, Neighbor, NeighborPlugin, ParticleSimScheduleSet,
 };
 use soil_derive::AtomData;
 use soil_verlet::VelocityVerletPlugin;

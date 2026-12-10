@@ -16,11 +16,28 @@ jobs:
         run: |
           curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Build and check zero sorry
+      - name: Build and verify zero sorry / standard axioms only
         working-directory: proof
         run: |
           lake build
-          if grep -rnE '\b(sorry|admit)\b' SoilProof.lean SoilProof/; then
-            echo "Found sorry/admit in Lean proofs!"
-            exit 1
-          fi
+          lake env lean --stdin <<'EOF'
+          import SoilProof
+          import Lean
+          open Lean
+
+          #eval show CoreM Unit from do
+            let env ← getEnv
+            let allowed : NameSet :=
+              NameSet.empty |>.insert ``propext |>.insert ``Classical.choice |>.insert ``Quot.sound
+            let mut checked := 0
+            for (name, _) in env.constants.map₁.toList do
+              if name.getRoot == `SoilProof then
+                let axioms ← collectAxioms name
+                for ax in axioms do
+                  if !allowed.contains ax then
+                    throwError "Disallowed axiom {ax} used by {name}"
+                checked := checked + 1
+            if checked == 0 then
+              throwError "No SoilProof declarations found"
+            IO.println s!"Verified {checked} SoilProof declarations: zero sorryAx, standard axioms only."
+          EOF

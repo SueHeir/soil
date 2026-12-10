@@ -1,5 +1,5 @@
 //! Validation and communication-path measurement for `ParticleStore`.
-use soil_core::{Atom, AtomData, AtomDataRegistry, ParticleStore, ParticleStoreError};
+use soil_core::{Atom, AtomDataRegistry, ParticleStore, ParticleStoreError};
 use soil_derive::AtomData as DeriveAtomData;
 use std::{env, fs, time::Instant};
 

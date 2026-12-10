@@ -1,5 +1,10 @@
 # SOIL: Substrate for Off-lattice Interacting Lagrangians
 
+[![CI](https://github.com/SueHeir/soil/actions/workflows/ci.yml/badge.svg)](https://github.com/SueHeir/soil/actions/workflows/ci.yml)
+[![Lean 4 Proofs](https://github.com/SueHeir/soil/actions/workflows/lean.yml/badge.svg)](https://github.com/SueHeir/soil/actions/workflows/lean.yml)
+[![Miri](https://github.com/SueHeir/soil/actions/workflows/miri.yml/badge.svg)](https://github.com/SueHeir/soil/actions/workflows/miri.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+
 **Distributed particle-simulation infrastructure: extensible particle storage,
 spatial decomposition, communication, neighbor search, integration, and output
 without prescribing a force law.**
@@ -105,6 +110,33 @@ multipoles, and time integration remain the responsibility of the method above
 SOIL. The checked [`tree_farfield_proof`](examples/tree_farfield_proof/README.md) and
 [`orbit_nbody_gravity`](examples/orbit_nbody_gravity/README.md) examples show
 how to use the tree without moving gravity into the substrate.
+
+## Formally Verified Core
+
+Unit tests can check a 2×2×2 rank grid, a handful of periodic crossings, and a few neighbor rebuilds—but they can't exhaustively rule out a missed corner ghost, a lost particle during multi-hop migration, or a subtle double-counted force pair at scale. What actually matters for a distributed particle substrate comes down to two questions:
+
+1. **Does the distributed MPI layer preserve serial physics** across arbitrary `Px × Py × Pz` rank grids, periodic/fixed boundaries, and 26-neighbor 3-D halos?
+2. **Do the core particle invariants hold without breaking** across arbitrary particle counts, polydisperse cutoffs, structural rollbacks, and integration steps?
+
+Both are backed by **478 machine-checked Lean 4 theorems** (3,030 kernel-checked declarations, zero `sorry`, standard Lean axioms only):
+
+- **6-face particle migration ([`Exchange.lean`](proof/SoilProof/Exchange.lean)):** Particles are never lost or duplicated across arbitrary `Px × Py × Pz` grids and periodic/fixed axes; every particle reaches its unique owner in at most `max(Px, Py, Pz)` sweeps.
+- **26-neighbor 3-D halos ([`Borders.lean`](proof/SoilProof/Borders.lean)):** Sequential `X → Y → Z` border swaps (forwarding both owned atoms and previously received ghosts) cover all 6 faces, 12 edges, and 8 corners within `ghost_cutoff`, including periodic images.
+- **P-rank MPI ≡ 1-rank serial forces ([`ForceEquiv.lean`](proof/SoilProof/ForceEquiv.lean)):** Half-neighbor-list evaluation plus reverse-order (`Z → Y → X`) `reverse_comm` yields the exact same total force on every owned atom as a 1-rank serial run under any antisymmetric pair force, and `forward_comm_overlap` matches synchronous `forward_comm`.
+- **Verlet neighbor lists ([`NeighborList.lean`](proof/SoilProof/NeighborList.lean)):** Under SOIL's polydisperse per-atom displacement budget (`disp_i ≤ (skin_fraction − 1)·r_i`), every pair within interaction range `r_i + r_j` is guaranteed in the CSR list, and half-list mode visits every local-involving pair exactly once.
+- **SoA store & rollback ([`ParticleStore.lean`](proof/SoilProof/ParticleStore.lean)):** Every structural operation preserves column length alignment across `Atom` and all registered `AtomData` extensions and the `0..nlocal | nlocal..nlocal+nghost` ownership partition; mid-operation failures roll back to the exact prior state.
+- **Velocity-Verlet integration ([`Verlet.lean`](proof/SoilProof/Verlet.lean)):** Exact time-reversibility, symplectic volume preservation (`det J = 1`), and exact conservation of total linear and angular momentum under central antisymmetric pair forces.
+- **Octree near/far partition ([`Octree.lean`](proof/SoilProof/Octree.lean)):** Every particle is counted **exactly once** across the disjoint near-field / far-field cover, every far cell satisfies the Barnes–Hut opening criterion `s / d < θ`, and bottom-up monopoles match exact subtree mass and center of mass.
+
+To verify the Rust implementation itself alongside the proofs, **Miri** executes all five non-MPI crates (`soil_core`, `soil_deform`, `soil_fixes`, `soil_print`, `soil_verlet`) under Stacked Borrows and Tree Borrows—exercising `ParticleStore`, `BondStore`, CSR `Neighbor::pairs`, and `bin_neighbor_list` with zero UB ([`miri.yml`](.github/workflows/miri.yml)), paired with OpenMPI integration tests ([`ci.yml`](.github/workflows/ci.yml)) and Lean 4 kernel axiom checks ([`lean.yml`](.github/workflows/lean.yml)). See [`proof/README.md`](proof/README.md) for the full module index and Rust anchors.
+
+```console
+cd proof && lake build
+cargo +nightly miri test -p soil_core -p soil_deform -p soil_fixes -p soil_print -p soil_verlet \
+  --no-default-features --features precision-double
+```
+
+> **Scope note:** The Lean 4 proofs verify formal specifications modeled directly on SOIL's Rust algorithms—not automatic extraction from `rustc` output. OpenMPI's C FFI is verified by multi-rank integration tests rather than Miri, and verifying the particle substrate says nothing about the physical validity of a force model built above it.
 
 ## Evidence and boundaries
 

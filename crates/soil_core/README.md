@@ -98,6 +98,9 @@ must establish a complete core layout before any extension is registered.
 ## Features
 
 - `mpi_backend` (default): Enable MPI; disable for serial-only builds
+- `precision-double` (default): `Real = f64`, `Accum = f64`
+- `precision-mixed`: `Real = f32`, `Accum = f64`
+- `precision-single`: `Real = f32`, `Accum = f32`
 
 ## License
 

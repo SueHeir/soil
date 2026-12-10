@@ -6,16 +6,16 @@ use serde::Deserialize;
 
 #[derive(Deserialize)]
 struct RunStage {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    steps: Option<u32>,
-    #[serde(default)]
-    dt: Option<f64>,
-    #[serde(default)]
-    skip: Option<bool>,
-    #[serde(default)]
-    save_at_end: Option<bool>,
+    #[serde(default, rename = "name")]
+    _name: Option<String>,
+    #[serde(default, rename = "steps")]
+    _steps: Option<u32>,
+    #[serde(default, rename = "dt")]
+    _dt: Option<f64>,
+    #[serde(default, rename = "skip")]
+    _skip: Option<bool>,
+    #[serde(default, rename = "save_at_end")]
+    _save_at_end: Option<bool>,
     #[serde(flatten)]
     overrides: toml::Table,
 }

@@ -1,11 +1,13 @@
 use super::*;
 use crate::restart::{write_restart_inner, RestartData};
 use crate::thermo::{capitalize, default_columns, parse_thermo_column, print_thermo, setup_thermo};
-use grass_scheduler::Scheduler;
+use grass_app::prelude::*;
+use grass_scheduler::{Res, Scheduler};
 use soil_core::{
-    apply_permutation_in_place, Accum, Atom, AtomData, AtomDataRegistry, CommResource, Domain,
-    Input, Neighbor, ParticleSimScheduleSet, ParticleStore, Real, RunConfig, RunState,
-    ScheduleSetupSet, SingleProcessComm,
+    apply_permutation_in_place, Accum, Atom, AtomData, AtomDataRegistry, AtomPlugin, CommResource,
+    Config, Domain, DomainPlugin, GroupPlugin, GroupRegistry, Input, Neighbor, NeighborPlugin,
+    ParticleSimScheduleSet, ParticleStore, Real, RunConfig, RunPlugin, RunState, ScheduleSetupSet,
+    SingleProcessComm,
 };
 use std::any::Any;
 use std::fs::{self, File};
@@ -581,4 +583,119 @@ fn substrate_migration_across_domain_boundary_bit_identical() {
 fn substrate_restart_and_migration_roundtrip() {
     restart_file_roundtrip_case("bincode");
     substrate_migration_across_domain_boundary_bit_identical();
+}
+
+/// Two atoms inside a static region group, one outside; checkpoints go to `output_dir`.
+fn static_group_restart_app(output_dir: &str, read: bool, print_first: bool) -> App {
+    let mut app = App::new();
+    app.add_resource(Config::from_str(&format!(
+        r#"
+[domain]
+x_high = 10.0
+y_high = 10.0
+z_high = 10.0
+
+[restart]
+interval = 1
+read = {read}
+
+[[group]]
+name = "wall"
+region = {{ type = "block", min = [8, 0, 0], max = [10, 10, 10] }}
+dynamic = false
+"#
+    )));
+    app.add_resource(CommResource(Box::new(SingleProcessComm::new())));
+    app.add_resource(Input {
+        filename: "static-group-restart.toml".to_string(),
+        output_dir: Some(output_dir.to_string()),
+    });
+    app.add_plugins(AtomPlugin)
+        .add_plugins(DomainPlugin)
+        .add_plugins(NeighborPlugin)
+        .add_plugins(RunPlugin);
+    if print_first {
+        app.add_plugins(PrintPlugin).add_plugins(GroupPlugin);
+    } else {
+        app.add_plugins(GroupPlugin).add_plugins(PrintPlugin);
+    }
+    app
+}
+
+fn push_tagged_atom(app: &App, tag: u32, x: f64) {
+    let atoms = app.resource_cell(std::any::TypeId::of::<Atom>()).unwrap();
+    let mut atoms = atoms.borrow_mut();
+    let atoms = atoms.downcast_mut::<Atom>().unwrap();
+    let registry = app.get_resource_ref::<AtomDataRegistry>().unwrap();
+    let mut store = ParticleStore::new(atoms, &registry);
+    store.discard_ghosts().unwrap();
+    store.push_default_local(u64::from(tag) + 1).unwrap();
+    let i = atoms.nlocal() as usize - 1;
+    atoms.tag[i] = tag;
+    atoms.pos[i] = [x as Real, 5.0, 5.0];
+    atoms.cutoff_radius[i] = 0.5;
+}
+
+fn wall_tags(app: &App) -> Vec<u32> {
+    let atoms = app.get_resource_ref::<Atom>().unwrap();
+    let groups = app.get_resource_ref::<GroupRegistry>().unwrap();
+    let wall = groups.expect("wall");
+    assert_eq!(wall.mask.len(), atoms.nlocal() as usize);
+    let mut tags: Vec<u32> = (0..wall.mask.len())
+        .filter(|&i| wall.mask[i])
+        .map(|i| atoms.tag[i])
+        .collect();
+    assert_eq!(wall.count, tags.len());
+    tags.sort_unstable();
+    tags
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "requires host filesystem access disabled under Miri isolation"
+)]
+fn static_region_membership_survives_restart() {
+    for print_first in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "soil_static_group_restart_{}_{print_first}",
+            std::process::id()
+        ));
+        let dir_name = dir.to_string_lossy().into_owned();
+
+        let mut app = static_group_restart_app(&dir_name, false, print_first);
+        for (tag, x) in [(0, 9.0), (1, 8.5), (2, 1.0)] {
+            push_tagged_atom(&app, tag, x);
+        }
+        app.prepare();
+        app.run();
+        assert_eq!(wall_tags(&app), [0, 1]);
+
+        // Tag 1 leaves the region and tag 3 is inserted into it before the checkpoint.
+        push_tagged_atom(&app, 3, 9.5);
+        {
+            let atoms = app.resource_cell(std::any::TypeId::of::<Atom>()).unwrap();
+            let mut atoms = atoms.borrow_mut();
+            let atoms = atoms.downcast_mut::<Atom>().unwrap();
+            let i = atoms.tag.iter().position(|&tag| tag == 1).unwrap();
+            atoms.pos[i][0] = 2.0;
+        }
+        app.run();
+        assert_eq!(wall_tags(&app), [0, 1]);
+
+        let mut restarted = static_group_restart_app(&dir_name, true, print_first);
+        restarted.add_update_system(
+            |atoms: Res<Atom>, groups: Res<GroupRegistry>| {
+                let mask = &groups.expect("wall").mask;
+                assert_eq!(mask.len(), atoms.nlocal() as usize);
+                assert!((0..mask.len()).all(|i| mask[i] == (atoms.tag[i] < 2)));
+            },
+            ParticleSimScheduleSet::PreInitialIntegration,
+        );
+        restarted.prepare();
+        restarted.run();
+        assert_eq!(restarted.get_resource_ref::<Atom>().unwrap().nlocal(), 4);
+        assert_eq!(wall_tags(&restarted), [0, 1], "print_first={print_first}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1,13 +1,14 @@
 //! Atom groups: named subsets selected by type and/or spatial region.
 
-use std::{error::Error, fmt};
+use std::{any::Any, error::Error, fmt};
 
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 use serde::Deserialize;
 
 use crate::{
-    precision::real_to_f64, Atom, Config, ParticleSimScheduleSet, Region, ScheduleSetupSet,
+    apply_permutation_in_place, precision::real_to_f64, stage_tables, Atom, AtomData,
+    AtomDataRegistry, Config, ParticleSimScheduleSet, Region, RunState, ScheduleSetupSet,
     StageOverrides,
 };
 
@@ -25,8 +26,12 @@ pub struct GroupDef {
     /// Spatial region filter (AND-combined with type filter if both present).
     #[serde(default)]
     pub region: Option<Region>,
-    /// Whether the group re-evaluates membership every timestep.
+    /// Whether region membership is re-evaluated every timestep instead of fixed at setup.
     /// Defaults to `true` if a region is set, `false` otherwise.
+    ///
+    /// A static region group keeps the atoms it selected when it was defined, wherever they
+    /// move; atoms inserted later never join it. A group without a region always follows each
+    /// atom's current type, so later insertions of that type do join.
     #[serde(default)]
     pub dynamic: Option<bool>,
 }
@@ -36,6 +41,10 @@ impl GroupDef {
     /// Smart default: dynamic if a region is set, static otherwise.
     pub fn is_dynamic(&self) -> bool {
         self.dynamic.unwrap_or(self.region.is_some())
+    }
+
+    fn is_static_region(&self) -> bool {
+        self.region.is_some() && !self.is_dynamic()
     }
 }
 
@@ -149,11 +158,131 @@ impl Default for GroupRegistry {
 }
 
 /// Returns `true` if atom `i` passes the group filter (or if no mask is active).
+///
+/// Rows appended since the last mask rebuild are not members yet.
 #[inline(always)]
 pub fn group_includes(mask: Option<&[bool]>, i: usize) -> bool {
     match mask {
-        Some(m) => m[i],
+        Some(m) => m.get(i).copied().unwrap_or(false),
         None => true,
+    }
+}
+
+// ── Static region membership ────────────────────────────────────────────────
+
+/// Bit 0 belongs to the built-in "all" group, so it is free to mark rows already classified.
+const CLASSIFIED: u64 = 1;
+
+/// Bits that survive the `f64` transport of [`AtomData::pack`] exactly.
+const MEMBERSHIP_BITS: usize = f64::MANTISSA_DIGITS as usize;
+
+/// Per-atom static region membership; bit `g` refers to `GroupRegistry::groups[g]`.
+#[derive(Clone, Default)]
+struct StaticMembership {
+    bits: Vec<u64>,
+}
+
+impl AtomData for StaticMembership {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn snapshot(&self) -> Box<dyn AtomData> {
+        Box::new(self.clone())
+    }
+    fn len(&self) -> usize {
+        self.bits.len()
+    }
+    // SAFETY: caller appends the matching core and extension rows.
+    unsafe fn push_default(&mut self) {
+        self.bits.push(0);
+    }
+    fn reserve(&mut self, additional: usize) {
+        self.bits.reserve(additional);
+    }
+    // SAFETY: caller truncates the core and every other extension to the same length.
+    unsafe fn truncate(&mut self, n: usize) {
+        self.bits.truncate(n);
+    }
+    // SAFETY: caller removes the same row from the core and every other extension.
+    unsafe fn swap_remove(&mut self, i: usize) {
+        self.bits.swap_remove(i);
+    }
+    fn pack(&self, i: usize, buf: &mut Vec<f64>) {
+        buf.push(self.bits[i] as f64);
+    }
+    // SAFETY: caller appends the matching core and extension rows or rolls back.
+    unsafe fn unpack(&mut self, buf: &[f64]) -> usize {
+        self.bits.push(buf[0] as u64);
+        1
+    }
+    // SAFETY: caller applies the same validated permutation to every other column.
+    unsafe fn apply_permutation(&mut self, perm: &[usize], n: usize) {
+        apply_permutation_in_place(&mut self.bits, perm, n, &mut Vec::new());
+    }
+    // SAFETY: caller applies the same validated permutation to every other column.
+    unsafe fn apply_permutation_with_scratch(
+        &mut self,
+        perm: &[usize],
+        n: usize,
+        visited: &mut Vec<bool>,
+    ) {
+        apply_permutation_in_place(&mut self.bits, perm, n, visited);
+    }
+}
+
+/// Registers the membership column before atoms exist, so insertion and restart both carry it.
+fn register_static_membership(
+    config: Res<Config>,
+    atoms: Res<Atom>,
+    mut registry: ResMut<AtomDataRegistry>,
+) {
+    let needed = stage_tables(&config)
+        .unwrap_or_else(|error| panic!("{error}"))
+        .into_iter()
+        .flat_map(|stage| Config::from_table(stage).parse_array::<GroupDef>("group"))
+        .any(|def| def.is_static_region());
+    if needed && registry.get::<StaticMembership>().is_none() {
+        registry
+            .register_for_atoms(StaticMembership::default(), &atoms)
+            .unwrap_or_else(|error| panic!("failed to register group membership: {error}"));
+    }
+}
+
+/// Records which local atoms are in each static region group listed in `defined`.
+///
+/// With `keep_classified`, rows restored from a checkpoint retain their saved membership.
+fn classify_static_groups(
+    groups: &GroupRegistry,
+    atoms: &Atom,
+    registry: &AtomDataRegistry,
+    defined: &[usize],
+    keep_classified: bool,
+) {
+    let Some(mut membership) = registry.get_mut::<StaticMembership>() else {
+        return;
+    };
+    for i in 0..atoms.nlocal as usize {
+        let bits = &mut membership.bits[i];
+        if keep_classified && *bits & CLASSIFIED != 0 {
+            continue;
+        }
+        *bits |= CLASSIFIED;
+        for &g in defined {
+            let def = &groups.groups[g].def;
+            if !def.is_static_region() {
+                continue;
+            }
+            assert!(
+                g < MEMBERSHIP_BITS,
+                "static region group '{}' exceeds the limit of {MEMBERSHIP_BITS} groups",
+                def.name
+            );
+            *bits &= !(1 << g);
+            *bits |= u64::from(evaluate_membership(def, atoms, i)) << g;
+        }
     }
 }
 
@@ -174,29 +303,32 @@ fn evaluate_membership(def: &GroupDef, atoms: &Atom, i: usize) -> bool {
     true
 }
 
-fn rebuild_group_masks(groups: &mut GroupRegistry, atoms: &Atom) {
+fn rebuild_group_masks(groups: &mut GroupRegistry, atoms: &Atom, registry: &AtomDataRegistry) {
     let nlocal = atoms.nlocal as usize;
-    for group in groups.groups.iter_mut() {
-        // Skip static groups that are already initialized
-        if !group.def.is_dynamic() && !group.mask.is_empty() {
-            continue;
+    let mut membership = registry.get_mut::<StaticMembership>();
+    if let Some(membership) = membership.as_deref_mut() {
+        // An atom inserted after setup is classified as "in no static region group".
+        for bits in &mut membership.bits[..nlocal] {
+            *bits |= CLASSIFIED;
         }
+    }
+    for (g, group) in groups.groups.iter_mut().enumerate() {
         group.mask.clear();
-        group.mask.resize(nlocal, false);
-        group.count = 0;
-        if group.name == "all" {
-            for m in group.mask.iter_mut() {
-                *m = true;
-            }
-            group.count = nlocal;
+        if group.def.is_static_region() {
+            let membership = membership
+                .as_deref()
+                .expect("static region groups must be declared in [[group]]");
+            group.mask.extend(
+                membership.bits[..nlocal]
+                    .iter()
+                    .map(|bits| bits >> g & 1 == 1),
+            );
         } else {
-            for i in 0..nlocal {
-                if evaluate_membership(&group.def, atoms, i) {
-                    group.mask[i] = true;
-                    group.count += 1;
-                }
-            }
+            group
+                .mask
+                .extend((0..nlocal).map(|i| evaluate_membership(&group.def, atoms, i)));
         }
+        group.count = group.mask.iter().filter(|&&member| member).count();
     }
 }
 
@@ -213,7 +345,7 @@ impl Plugin for GroupPlugin {
 # name = "mobile"
 # type = [1, 2]                                              # optional: match atom_type
 # region = { type = "block", min = [0, 0, 0], max = [5, 5, 5] }  # optional: spatial region
-# dynamic = false                                            # optional: lock membership at setup (default: true if region set, false otherwise)"#,
+# dynamic = false                                            # optional: lock region membership at setup; atoms inserted later never join (default: true if region set, false otherwise)"#,
         )
     }
 
@@ -234,8 +366,27 @@ impl Plugin for GroupPlugin {
 
 fn install_groups(app: &mut App) {
     app.add_resource(GroupRegistry::new())
+        .add_setup_system(
+            register_static_membership.run_if(first_stage_only()),
+            ScheduleSetupSet::PreSetup,
+        )
         .add_setup_system(setup_groups, ScheduleSetupSet::PostSetup)
+        .add_update_system(
+            rebuild_groups.run_if(stage_starts),
+            ParticleSimScheduleSet::Setup,
+        )
         .add_update_system(rebuild_groups, ParticleSimScheduleSet::PreForce);
+}
+
+/// Restart and other setup systems may replace rows after [`setup_groups`] built the masks.
+fn stage_starts(
+    run_state: Option<Res<RunState>>,
+    scheduler_manager: Res<SchedulerManager>,
+) -> bool {
+    run_state.is_none_or(|state| {
+        let steps_done = state.cycle_count.get(scheduler_manager.index);
+        steps_done.is_none_or(|&steps| steps == 0)
+    })
 }
 
 // ── Systems ─────────────────────────────────────────────────────────────────
@@ -245,12 +396,14 @@ fn install_groups(app: &mut App) {
 pub fn setup_groups(
     config: Res<Config>,
     atoms: Res<Atom>,
+    registry: Res<AtomDataRegistry>,
     comm: Res<crate::CommResource>,
     mut groups: ResMut<GroupRegistry>,
     stage_overrides: Res<StageOverrides>,
     scheduler_manager: Res<SchedulerManager>,
 ) {
     let index = scheduler_manager.index;
+    let mut defined = Vec::new();
 
     if index == 0 {
         // First stage: parse global [[group]] config
@@ -287,6 +440,7 @@ pub fn setup_groups(
                 count: 0,
             });
         }
+        defined.extend(0..groups.groups.len());
     } else if stage_overrides.table.contains_key("group") {
         // Later stage with group overrides: merge/overlay by name
         let stage_defs: Vec<GroupDef> = stage_overrides.section("group");
@@ -297,21 +451,21 @@ pub fn setup_groups(
                 }
                 continue;
             }
-            if let Some(existing) = groups.groups.iter_mut().find(|g| g.name == def.name) {
-                // Replace definition, clear mask to force rebuild
+            if let Some(g) = groups.groups.iter().position(|g| g.name == def.name) {
                 if comm.rank() == 0 {
                     println!(
                         "Stage {}: redefining group '{}': {:?}",
                         index, def.name, def
                     );
                 }
-                existing.def = def;
-                existing.mask.clear();
+                groups.groups[g].def = def;
+                defined.push(g);
             } else {
                 // Add new group
                 if comm.rank() == 0 {
                     println!("Stage {}: adding group '{}': {:?}", index, def.name, def);
                 }
+                defined.push(groups.groups.len());
                 groups.groups.push(Group {
                     name: def.name.clone(),
                     def,
@@ -323,13 +477,17 @@ pub fn setup_groups(
     }
     // else: no group overrides in this stage, keep existing groups as-is
 
-    rebuild_group_masks(&mut groups, &atoms);
+    classify_static_groups(&groups, &atoms, &registry, &defined, index == 0);
+    rebuild_group_masks(&mut groups, &atoms, &registry);
 }
 
-/// Per-step system: recompute every dynamic group's membership mask against the
-/// current atom positions/types (static groups are left unchanged).
-pub fn rebuild_groups(atoms: Res<Atom>, mut groups: ResMut<GroupRegistry>) {
-    rebuild_group_masks(&mut groups, &atoms);
+/// Per-step system: realign every group's mask and count with the current local rows.
+pub fn rebuild_groups(
+    atoms: Res<Atom>,
+    registry: Res<AtomDataRegistry>,
+    mut groups: ResMut<GroupRegistry>,
+) {
+    rebuild_group_masks(&mut groups, &atoms, &registry);
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -383,7 +541,7 @@ mod tests {
             count: 0,
         });
         let atom = make_atom(&[(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)], &[0, 1]);
-        rebuild_group_masks(&mut registry, &atom);
+        rebuild_group_masks(&mut registry, &atom, &AtomDataRegistry::new());
         let all = registry.expect("all");
         assert_eq!(all.count, 2);
         assert!(all.mask.iter().all(|&m| m));
@@ -403,7 +561,7 @@ mod tests {
             mask: Vec::new(),
             count: 0,
         });
-        rebuild_group_masks(&mut registry, &atom);
+        rebuild_group_masks(&mut registry, &atom, &AtomDataRegistry::new());
         let g = registry.expect("type0");
         assert_eq!(g.count, 2);
         assert_eq!(g.mask, vec![true, false, true]);
@@ -430,7 +588,7 @@ mod tests {
             mask: Vec::new(),
             count: 0,
         });
-        rebuild_group_masks(&mut registry, &atom);
+        rebuild_group_masks(&mut registry, &atom, &AtomDataRegistry::new());
         let g = registry.expect("bottom");
         assert_eq!(g.count, 2);
         assert_eq!(g.mask, vec![true, true, false]);
@@ -457,7 +615,7 @@ mod tests {
             mask: Vec::new(),
             count: 0,
         });
-        rebuild_group_masks(&mut registry, &atom);
+        rebuild_group_masks(&mut registry, &atom, &AtomDataRegistry::new());
         let g = registry.expect("combo");
         assert_eq!(g.count, 1); // only atom 0 (type 0, z=1.0)
         assert_eq!(g.mask, vec![true, false, false]);
@@ -474,7 +632,7 @@ mod tests {
             mask: Vec::new(),
             count: 0,
         });
-        rebuild_group_masks(&mut registry, &atom);
+        rebuild_group_masks(&mut registry, &atom, &AtomDataRegistry::new());
         let g = registry.expect("empty");
         assert_eq!(g.count, 0);
         assert!(g.mask.iter().all(|&m| !m));
@@ -574,37 +732,24 @@ mod tests {
     }
 
     #[test]
-    fn test_static_group_skips_rebuild() {
+    fn test_static_type_group_realigns_a_stale_mask() {
         let atom = make_atom(
             &[(0.0, 0.0, 1.0), (0.0, 0.0, 3.0), (0.0, 0.0, 5.0)],
             &[0, 1, 0],
         );
-
-        // Create a static type group (dynamic = None, no region → static)
         let def = make_group_def("type0", Some(vec![0]), None);
         assert!(!def.is_dynamic());
-
         let mut registry = GroupRegistry::new();
         registry.groups.push(Group {
             name: "type0".to_string(),
             def,
-            mask: Vec::new(),
-            count: 0,
+            mask: vec![false, true],
+            count: 1,
         });
 
-        // First rebuild: mask is empty, so it gets built
-        rebuild_group_masks(&mut registry, &atom);
-        assert_eq!(registry.expect("type0").count, 2);
+        rebuild_group_masks(&mut registry, &atom, &AtomDataRegistry::new());
         assert_eq!(registry.expect("type0").mask, vec![true, false, true]);
-
-        // Manually change the mask to verify it's NOT rebuilt
-        registry.groups[0].mask = vec![false, false, false];
-        registry.groups[0].count = 0;
-
-        // Second rebuild: mask is non-empty and group is static → skipped
-        rebuild_group_masks(&mut registry, &atom);
-        assert_eq!(registry.groups[0].mask, vec![false, false, false]);
-        assert_eq!(registry.groups[0].count, 0);
+        assert_eq!(registry.expect("type0").count, 2);
     }
 
     #[test]
@@ -634,7 +779,7 @@ mod tests {
         });
 
         // First rebuild
-        rebuild_group_masks(&mut registry, &atom);
+        rebuild_group_masks(&mut registry, &atom, &AtomDataRegistry::new());
         assert_eq!(registry.expect("bottom").count, 2);
 
         // Manually change mask
@@ -642,7 +787,7 @@ mod tests {
         registry.groups[0].count = 0;
 
         // Second rebuild: dynamic group gets rebuilt
-        rebuild_group_masks(&mut registry, &atom);
+        rebuild_group_masks(&mut registry, &atom, &AtomDataRegistry::new());
         assert_eq!(registry.expect("bottom").count, 2);
         assert_eq!(registry.expect("bottom").mask, vec![true, true, false]);
     }
@@ -676,5 +821,180 @@ dynamic = true
         assert!(defs[1].is_dynamic()); // region, no explicit → true
         assert!(!defs[2].is_dynamic()); // region, explicit false
         assert!(defs[3].is_dynamic()); // type, explicit true
+    }
+
+    // ── Membership follows the particle ─────────────────────────────────────
+
+    const STATIC_GROUPS: &str = r#"
+[[group]]
+name = "typed"
+type = [1]
+
+[[group]]
+name = "wall"
+region = { type = "block", min = [8, 0, 0], max = [10, 10, 10] }
+dynamic = false
+"#;
+
+    /// Three atoms along x; tag 0 starts in the "wall" region and is the only type-1 atom.
+    fn static_group_app(toml: &str) -> App {
+        let mut app = App::new();
+        app.add_resource(Config::from_str(toml));
+        app.add_plugins(crate::AtomPlugin)
+            .add_plugins(crate::RunPlugin)
+            .add_plugins(GroupPlugin);
+        app.add_resource(CurrentState(crate::CommState::CommunicateOnly));
+        app.add_resource(crate::CommResource(Box::new(
+            crate::SingleProcessComm::new(),
+        )));
+        let mut atoms = make_atom(
+            &[(8.5, 5.0, 5.0), (5.5, 5.0, 5.0), (1.5, 5.0, 5.0)],
+            &[1, 0, 0],
+        );
+        atoms.natoms = 3;
+        app.add_resource(atoms);
+        app
+    }
+
+    fn with_store<R>(app: &App, f: impl FnOnce(&mut crate::ParticleStore<'_>) -> R) -> R {
+        let atoms = app.resource_cell(std::any::TypeId::of::<Atom>()).unwrap();
+        let mut atoms = atoms.borrow_mut();
+        let registry = app.get_resource_ref::<crate::AtomDataRegistry>().unwrap();
+        f(&mut crate::ParticleStore::new(
+            atoms.downcast_mut::<Atom>().unwrap(),
+            &registry,
+        ))
+    }
+
+    fn with_atoms(app: &App, f: impl FnOnce(&mut Atom)) {
+        let atoms = app.resource_cell(std::any::TypeId::of::<Atom>()).unwrap();
+        f(atoms.borrow_mut().downcast_mut::<Atom>().unwrap());
+    }
+
+    /// Sorted member tags, after checking that `mask` and `count` describe exactly the local rows.
+    fn members(app: &App, name: &str) -> Vec<u32> {
+        let atoms = app.get_resource_ref::<Atom>().unwrap();
+        let groups = app.get_resource_ref::<GroupRegistry>().unwrap();
+        let group = groups.expect(name);
+        assert_eq!(group.mask.len(), atoms.nlocal as usize, "mask of '{name}'");
+        let mut tags: Vec<u32> = (0..group.mask.len())
+            .filter(|&i| group.mask[i])
+            .map(|i| atoms.tag[i])
+            .collect();
+        assert_eq!(group.count, tags.len(), "count of '{name}'");
+        tags.sort_unstable();
+        tags
+    }
+
+    #[test]
+    fn static_membership_follows_a_permutation() {
+        let mut app = static_group_app(STATIC_GROUPS);
+        app.prepare();
+        app.run();
+        with_store(&app, |store| {
+            store.apply_permutation(&[2, 0, 1], &mut Vec::new())
+        })
+        .unwrap();
+        // Swap who is inside the region: static membership must not notice.
+        with_atoms(&app, |atoms| {
+            for i in 0..3 {
+                atoms.pos[i][0] = if atoms.tag[i] == 0 { 1.0 } else { 9.0 };
+            }
+        });
+        app.run();
+        assert_eq!(members(&app, "typed"), [0]);
+        assert_eq!(members(&app, "wall"), [0]);
+        assert_eq!(members(&app, "all"), [0, 1, 2]);
+    }
+
+    #[test]
+    fn static_membership_follows_a_deletion() {
+        let mut app = static_group_app(STATIC_GROUPS);
+        app.prepare();
+        app.run();
+        with_store(&app, |store| store.swap_remove(0)).unwrap();
+        app.run();
+        assert!(members(&app, "typed").is_empty());
+        assert!(members(&app, "wall").is_empty());
+        assert_eq!(members(&app, "all"), [1, 2]);
+    }
+
+    #[test]
+    fn inserted_atoms_join_type_groups_but_not_static_region_groups() {
+        let mut app = static_group_app(STATIC_GROUPS);
+        app.prepare();
+        app.run();
+        with_store(&app, |store| store.push_default_local(4)).unwrap();
+        with_atoms(&app, |atoms| {
+            atoms.tag[3] = 3;
+            atoms.atom_type[3] = 1;
+            atoms.pos[3] = [9.0, 5.0, 5.0];
+        });
+        app.run();
+        assert_eq!(members(&app, "typed"), [0, 3]);
+        assert_eq!(members(&app, "wall"), [0]);
+        assert_eq!(members(&app, "all"), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn static_membership_migrates_between_ranks() {
+        let mut source = static_group_app(STATIC_GROUPS);
+        source.prepare();
+        source.run();
+        let mut target = static_group_app(STATIC_GROUPS);
+        target.add_resource(Atom::new());
+        target.prepare();
+        target.run();
+
+        with_atoms(&source, |atoms| atoms.pos[0][0] = 1.0);
+        let mut payload = Vec::new();
+        with_store(&source, |store| {
+            store.pack_migrant(0, &mut payload)?;
+            store.swap_remove(0)
+        })
+        .unwrap();
+        with_store(&target, |store| store.append_migrant(&payload)).unwrap();
+        source.run();
+        target.run();
+
+        assert!(members(&source, "wall").is_empty());
+        assert_eq!(members(&target, "wall"), [0]);
+        assert_eq!(members(&target, "typed"), [0]);
+    }
+
+    #[test]
+    fn a_later_stage_reselects_only_the_groups_it_redefines() {
+        let toml = r#"
+[[group]]
+name = "kept"
+region = { type = "block", min = [8, 0, 0], max = [10, 10, 10] }
+dynamic = false
+
+[[group]]
+name = "moved"
+region = { type = "block", min = [8, 0, 0], max = [10, 10, 10] }
+dynamic = false
+
+[[run]]
+steps = 1
+
+[[run]]
+steps = 1
+
+[[run.group]]
+name = "moved"
+region = { type = "block", min = [0, 0, 0], max = [2, 10, 10] }
+dynamic = false
+"#;
+        let mut app = static_group_app(toml);
+        app.start();
+        assert_eq!(members(&app, "kept"), [0]);
+        assert_eq!(members(&app, "moved"), [2]);
+    }
+
+    #[test]
+    fn rows_beyond_the_mask_are_not_members() {
+        assert!(group_includes(Some(&[true]), 0));
+        assert!(!group_includes(Some(&[true]), 1));
     }
 }

@@ -13,7 +13,7 @@ use grass_scheduler::prelude::*;
 use serde::Deserialize;
 
 use soil_core::{
-    stage_tables, Atom, CommResource, Config, GroupLookupError, GroupRegistry,
+    group_includes, stage_tables, Atom, CommResource, Config, GroupLookupError, GroupRegistry,
     ParticleSimScheduleSet, Real, ScheduleSetupSet,
 };
 
@@ -142,7 +142,7 @@ fn apply_pin_impl(
         let pinned = state.captured.entry(def.group.clone()).or_insert_with(|| {
             let mut map = HashMap::new();
             for i in 0..nlocal {
-                if group.mask[i] {
+                if group_includes(Some(&group.mask), i) {
                     map.insert(atoms.tag[i], atoms.pos[i].map(f64::from));
                 }
             }
@@ -150,7 +150,7 @@ fn apply_pin_impl(
         });
 
         for i in 0..nlocal {
-            if group.mask[i] {
+            if group_includes(Some(&group.mask), i) {
                 if let Some(&pos) = pinned.get(&atoms.tag[i]) {
                     atoms.pos[i] = pos.map(|c| c as Real);
                 }

@@ -1,5 +1,7 @@
 //! MPI and single-process ghost communication, atom migration, and reverse force reduction.
 
+use std::ops::Range;
+
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -154,7 +156,8 @@ pub struct CommTopology {
     pub swap_directions: [[i32; 3]; 2],
     /// Periodic shift sign per swap slot (lower/upper) in each dimension.
     pub periodic_swap: [[f64; 3]; 2],
-    /// Per-swap sendlists recorded at the last ghost rebuild.
+    /// Per-swap sendlists recorded at the last ghost rebuild; a multi-hop round sends only
+    /// ghosts received by the previous round in the same direction.
     pub swap_data: Vec<SwapData>,
     /// Number of swap layers needed per dimension (`0` = uninitialized).
     pub maxneed: [i32; 3],
@@ -353,7 +356,24 @@ struct BorderSwap {
     swap: usize,
     change_pos: [f64; 3],
     vel_offset: [f64; 3],
-    scan_end: usize,
+    /// Rows eligible for sending: everything on the first hop, received ghosts on later hops.
+    scan: Range<usize>,
+}
+
+/// Halo depth along `dim` for `cutoff`, inflated on sheared faces so border selection stays conservative.
+fn border_reach(domain: &Domain, dim: usize, cutoff: f64) -> f64 {
+    let inflate = if domain.triclinic {
+        match dim {
+            0 => {
+                1.0 + domain.tilt[0].abs() / domain.size[1] + domain.tilt[1].abs() / domain.size[2]
+            }
+            1 => 1.0 + domain.tilt[2].abs() / domain.size[2],
+            _ => 1.0,
+        }
+    } else {
+        1.0
+    };
+    cutoff * inflate
 }
 
 fn pack_border_atoms(
@@ -373,28 +393,16 @@ fn pack_border_atoms(
     let swap = params.swap;
 
     if domain.triclinic {
-        // Inflate sheared-face lamda skin by tilt so border selection stays conservative.
         let lo_face = domain.sub_lamda_low[dim];
         let hi_face = domain.sub_lamda_high[dim];
-        let inflate = match dim {
-            0 => {
-                1.0 + domain.tilt[0].abs() / domain.size[1] + domain.tilt[1].abs() / domain.size[2]
-            }
-            1 => 1.0 + domain.tilt[2].abs() / domain.size[2],
-            _ => 1.0,
-        };
-        let cut_l = if use_fixed_cut {
-            (ghost_cutoff / domain.size[dim]) * inflate
-        } else {
-            0.0
-        };
-        for i in 0..params.scan_end {
+        let cut_l = border_reach(domain, dim, ghost_cutoff) / domain.size[dim];
+        for i in params.scan.clone() {
             let pr = atoms.pos[i];
             let lam_dim = domain.x2lamda([to_f64(pr[0]), to_f64(pr[1]), to_f64(pr[2])])[dim];
             let cut = if use_fixed_cut {
                 cut_l
             } else {
-                (to_f64(atoms.cutoff_radius[i]) * 4.0 / domain.size[dim]) * inflate
+                border_reach(domain, dim, to_f64(atoms.cutoff_radius[i]) * 4.0) / domain.size[dim]
             };
             let in_skin = if swap == 0 {
                 lam_dim < lo_face + cut
@@ -440,7 +448,7 @@ fn pack_border_atoms(
         }
     }
 
-    for i in 0..params.scan_end {
+    for i in params.scan.clone() {
         let pos_dim = atoms.pos_component(i, dim);
         let in_skin = if use_fixed_cut {
             if swap == 0 {
@@ -479,7 +487,8 @@ fn pack_orthogonal_border_bins(
     let dim = params.dim;
     let swap = params.swap;
     let nlocal = atoms.nlocal as usize;
-    if nlocal == 0 || params.scan_end < nlocal || neighbor.bin_size[dim] <= 0.0 {
+    let covers_locals = params.scan.start == 0 && params.scan.end >= nlocal;
+    if nlocal == 0 || !covers_locals || neighbor.bin_size[dim] <= 0.0 {
         return false;
     }
 
@@ -560,7 +569,7 @@ fn pack_orthogonal_border_bins(
     }
 
     // Ghosts received in earlier swaps are outside sorted_local_cell but eligible for corner forwarding.
-    for i in nlocal..params.scan_end {
+    for i in nlocal..params.scan.end {
         let pos_dim = atoms.pos_component(i, dim);
         let in_skin = if swap == 0 {
             pos_dim < fixed_thresh
@@ -1204,7 +1213,10 @@ pub fn borders(
             if dec == 1 {
                 topo.maxneed[dim] = 1;
             } else {
-                topo.maxneed[dim] = (domain.ghost_cutoff / sub_len).ceil().max(1.0) as i32;
+                let reach = border_reach(&domain, dim, domain.ghost_cutoff);
+                let hops = (reach / sub_len).ceil().max(1.0);
+                // Widths can differ in the last bit; every rank must post the same swaps.
+                topo.maxneed[dim] = -comm.all_reduce_min_f64(-hops) as i32;
             }
         }
         if comm.rank() == 0 {
@@ -1222,12 +1234,13 @@ pub fn borders(
 
     let mut swap_idx = 0usize;
     let rank = comm.rank();
-    let mut scan_end = atoms.nlocal as usize;
 
     for dim in 0..3 {
+        // Per direction, the next hop relays only what the previous one received: rescanning
+        // earlier rows would duplicate ghosts and send them back to their origin.
+        let mut scan = [0..atoms.len(), 0..atoms.len()];
         for _need in 0..topo.maxneed[dim] {
-            let dim_scan_end = scan_end;
-            for swap in 0..2 {
+            for (swap, scan) in scan.iter_mut().enumerate() {
                 let to_proc = topo.swap_directions[swap][dim];
                 let from_proc = topo.swap_directions[(swap + 1) % 2][dim];
                 let po = topo.periodic_swap[swap][dim];
@@ -1270,7 +1283,7 @@ pub fn borders(
                     swap,
                     change_pos: pbc_shift,
                     vel_offset: vel_shift,
-                    scan_end: dim_scan_end,
+                    scan: scan.clone(),
                 };
                 let count = pack_border_atoms(
                     &mut atoms,
@@ -1308,9 +1321,9 @@ pub fn borders(
                 entry.from_proc = from_proc;
                 entry.periodic_offset = pbc_shift;
                 entry.vel_offset = vel_shift;
+                *scan = swap_recv_start..swap_recv_start + swap_recv_count;
                 swap_idx += 1;
             }
-            scan_end = atoms.nlocal as usize + atoms.nghost as usize;
         }
     }
     topo.swap_data.truncate(swap_idx);
@@ -1839,7 +1852,7 @@ mod tests {
             swap: 0,
             change_pos: [0.0; 3],
             vel_offset: [0.0; 3],
-            scan_end: 6,
+            scan: 0..6,
         };
         pack_border_atoms(
             &mut linear_atoms,
@@ -2155,5 +2168,319 @@ mod tests {
             0.1,
             "ghost velocity copied from owner"
         );
+    }
+
+    // ── Ghost construction on several ranks, one thread each ────────────────
+
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// Thread-backed ranks joined by one ordered channel per (source, destination) pair.
+    struct ThreadComm {
+        rank: i32,
+        decomp: [i32; 3],
+        to: Vec<Mutex<Sender<Vec<f64>>>>,
+        from: Vec<Mutex<Receiver<Vec<f64>>>>,
+    }
+
+    impl ThreadComm {
+        fn grid(decomp: [i32; 3]) -> Vec<Self> {
+            let size = (decomp[0] * decomp[1] * decomp[2]) as usize;
+            let mut ranks: Vec<Self> = (0..size)
+                .map(|rank| ThreadComm {
+                    rank: rank as i32,
+                    decomp,
+                    to: Vec::new(),
+                    from: Vec::new(),
+                })
+                .collect();
+            for source in 0..size {
+                for dest in 0..size {
+                    let (sender, receiver) = channel();
+                    ranks[source].to.push(Mutex::new(sender));
+                    ranks[dest].from.push(Mutex::new(receiver));
+                }
+            }
+            ranks
+        }
+
+        fn reduce(&self, local: f64, op: fn(f64, f64) -> f64) -> f64 {
+            if self.rank != 0 {
+                self.send_f64(0, &[local]);
+                return self.recv_f64(0)[0];
+            }
+            let total = (1..self.size()).fold(local, |acc, r| op(acc, self.recv_f64(r)[0]));
+            (1..self.size()).for_each(|r| self.send_f64(r, &[total]));
+            total
+        }
+    }
+
+    impl CommBackend for ThreadComm {
+        fn rank(&self) -> i32 {
+            self.rank
+        }
+        fn size(&self) -> i32 {
+            self.decomp.iter().product()
+        }
+        fn processor_decomposition(&self) -> [i32; 3] {
+            self.decomp
+        }
+        fn processor_position(&self) -> [i32; 3] {
+            let [_, py, pz] = self.decomp;
+            [self.rank / (py * pz), (self.rank / pz) % py, self.rank % pz]
+        }
+        fn set_processor_grid(&mut self, _decomp: [i32; 3], _position: [i32; 3]) {}
+        fn all_reduce_sum_f64(&self, local: f64) -> f64 {
+            self.reduce(local, |a, b| a + b)
+        }
+        fn all_reduce_min_f64(&self, local: f64) -> f64 {
+            self.reduce(local, f64::min)
+        }
+        fn barrier(&self) {
+            self.reduce(0.0, |a, _| a);
+        }
+        fn send_f64(&self, dest: i32, buf: &[f64]) {
+            let sender = self.to[dest as usize].lock().unwrap();
+            sender.send(buf.to_vec()).expect("peer rank stopped");
+        }
+        fn recv_f64(&self, source: i32) -> Vec<f64> {
+            let receiver = self.from[source as usize].lock().unwrap();
+            receiver
+                .recv_timeout(Duration::from_secs(20))
+                .expect("ranks disagree on the message sequence")
+        }
+        fn recv_f64_any(&self) -> Vec<f64> {
+            unreachable!("ghost communication names its source")
+        }
+        fn sendrecv_f64(&self, dest: i32, send_buf: &[f64], source: i32) -> Vec<f64> {
+            self.send_f64(dest, send_buf);
+            self.recv_f64(source)
+        }
+        fn sendrecv_f64_into(&self, dest: i32, send_buf: &[f64], source: i32, recv: &mut [f64]) {
+            recv.copy_from_slice(&self.sendrecv_f64(dest, send_buf, source));
+        }
+        fn sendrecv_batch_f64_into(&self, ops: &mut [SendRecvOp<'_>]) {
+            for op in ops.iter().filter(|op| op.dest != -1) {
+                self.send_f64(op.dest, op.send_buf);
+            }
+            for op in ops.iter_mut().filter(|op| op.source != -1) {
+                op.recv_buf.copy_from_slice(&self.recv_f64(op.source));
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct GhostCase {
+        decomp: [i32; 3],
+        periodic: bool,
+        ghost_cutoff: f64,
+        size: [f64; 3],
+        tilt_xy: f64,
+    }
+
+    impl GhostCase {
+        fn domain(&self, comm: &dyn CommBackend) -> Domain {
+            let boundary = if self.periodic { "periodic" } else { "fixed" };
+            let config: crate::DomainConfig = toml::from_str(&format!(
+                "x_high = {:?}\ny_high = {:?}\nz_high = {:?}\n\
+                 boundary_x = '{boundary}'\nboundary_y = '{boundary}'\nboundary_z = '{boundary}'",
+                self.size[0], self.size[1], self.size[2],
+            ))
+            .unwrap();
+            let mut domain = crate::decompose_domain(&config, comm);
+            domain.ghost_cutoff = self.ghost_cutoff;
+            domain.triclinic = self.tilt_xy != 0.0;
+            domain.tilt[0] = self.tilt_xy;
+            domain
+        }
+
+        /// Quasi-random fractional coordinates, the same on every rank.
+        fn atoms(&self) -> Vec<[f64; 3]> {
+            (0..60)
+                .map(|i| [0.754877666, 0.569840291, 0.362437105].map(|g| (g * i as f64) % 1.0))
+                .collect()
+        }
+
+        /// Every image, by tag and shift, inside this rank's halo, minus the atoms it owns.
+        fn expected_ghosts(&self, domain: &Domain) -> Vec<(u32, [i32; 3])> {
+            let skew = [1.0 + self.tilt_xy.abs() / self.size[1], 1.0, 1.0];
+            let mut ghosts = Vec::new();
+            for (tag, lam) in self.atoms().into_iter().enumerate() {
+                let halo = |d: usize, shift: i32| {
+                    let reach = self.ghost_cutoff * skew[d] / self.size[d];
+                    let x = lam[d] + shift as f64;
+                    x >= domain.sub_lamda_low[d] - reach && x < domain.sub_lamda_high[d] + reach
+                };
+                let range = if self.periodic { -1..=1 } else { 0..=0 };
+                for sx in range.clone().filter(|&s| halo(0, s)) {
+                    for sy in range.clone().filter(|&s| halo(1, s)) {
+                        for sz in range.clone().filter(|&s| halo(2, s)) {
+                            let shift = [sx, sy, sz];
+                            if shift != [0; 3] || !owns(domain, lam) {
+                                ghosts.push((tag as u32, shift));
+                            }
+                        }
+                    }
+                }
+            }
+            ghosts.sort_unstable();
+            ghosts
+        }
+    }
+
+    fn owns(domain: &Domain, lam: [f64; 3]) -> bool {
+        (0..3).all(|d| lam[d] >= domain.sub_lamda_low[d] && lam[d] < domain.sub_lamda_high[d])
+    }
+
+    /// Periodic image of `atoms.pos[i]` relative to the primary position of its tag.
+    fn image_shift(case: &GhostCase, domain: &Domain, atoms: &Atom, i: usize) -> [i32; 3] {
+        let home = case.atoms()[atoms.tag[i] as usize];
+        let lam = domain.x2lamda(atoms.pos[i].map(to_f64));
+        std::array::from_fn(|d| {
+            let shift = lam[d] - home[d];
+            assert!(
+                (shift - shift.round()).abs() < 1e-5,
+                "ghost is not an image"
+            );
+            shift.round() as i32
+        })
+    }
+
+    fn check_ghosts_on_rank(case: GhostCase, comm: ThreadComm) {
+        let domain = case.domain(&comm);
+        let mut atoms = Atom::new();
+        for (tag, lam) in case.atoms().into_iter().enumerate() {
+            if owns(&domain, lam) {
+                atoms.push_test_atom(tag as u32, domain.lamda2x(lam), 0.1, 1.0);
+            }
+        }
+        atoms.nlocal = atoms.len() as u32;
+
+        let mut app = App::new();
+        app.add_resource(atoms);
+        app.add_resource(domain);
+        app.add_resource(AtomDataRegistry::new());
+        app.add_resource(CommResource(Box::new(comm)));
+        app.add_resource(CommBuffers::default());
+        app.add_resource(CommTopology {
+            swap_directions: [[-1; 3]; 2],
+            periodic_swap: [[0.0; 3]; 2],
+            swap_data: Vec::new(),
+            maxneed: [0; 3],
+        });
+        app.add_update_system(comm_setup, ParticleSimScheduleSet::Setup);
+        app.add_update_system(borders, ParticleSimScheduleSet::PreNeighbor);
+        app.prepare();
+        app.run();
+
+        let cell = app.resource_cell(std::any::TypeId::of::<Atom>()).unwrap();
+        let mut atoms = cell.borrow_mut();
+        let atoms = atoms.downcast_mut::<Atom>().unwrap();
+        let domain = app.get_resource_ref::<Domain>().unwrap();
+        let topo = app.get_resource_ref::<CommTopology>().unwrap();
+        let registry = app.get_resource_ref::<AtomDataRegistry>().unwrap();
+        let comm = app.get_resource_ref::<CommResource>().unwrap();
+        let nlocal = atoms.nlocal as usize;
+
+        let mut ghosts: Vec<_> = (nlocal..atoms.len())
+            .map(|i| (atoms.tag[i], image_shift(&case, &domain, atoms, i)))
+            .collect();
+        ghosts.sort_unstable();
+        let expected = case.expected_ghosts(&domain);
+        assert_eq!(ghosts, expected, "{case:?} rank {}", comm.rank());
+
+        // Forward: ghosts follow a displacement applied to owners only.
+        let before: Vec<_> = atoms.pos.to_vec();
+        for i in 0..nlocal {
+            atoms.pos[i][2] += (0.01 * f64::from(atoms.tag[i])) as Real;
+        }
+        forward_comm(atoms, &registry, &topo, &**comm, &mut Vec::new());
+        for (i, old) in before.iter().enumerate().skip(nlocal) {
+            let moved = to_f64(atoms.pos[i][2]) - to_f64(old[2]);
+            assert!((moved - 0.01 * f64::from(atoms.tag[i])).abs() < 1e-5);
+        }
+
+        // Reverse: every ghost returns exactly one unit to the owner of its tag.
+        for i in 0..atoms.len() {
+            atoms.force[i] = [1.0, 0.0, 0.0];
+        }
+        reverse_send_force_impl(&**comm, &topo, atoms, &registry, &mut Vec::new());
+        for tag in 0..case.atoms().len() as u32 {
+            let copies = comm.all_reduce_sum_f64(
+                expected.iter().filter(|(ghost, _)| *ghost == tag).count() as f64,
+            );
+            if let Some(i) = (0..nlocal).find(|&i| atoms.tag[i] == tag) {
+                assert_eq!(to_f64(atoms.force[i][0]), 1.0 + copies, "tag {tag}");
+            }
+        }
+    }
+
+    fn check_ghosts(case: GhostCase) {
+        std::thread::scope(|scope| {
+            for comm in ThreadComm::grid(case.decomp) {
+                scope.spawn(move || check_ghosts_on_rank(case, comm));
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "many threaded cases over safe code; too slow under Miri"
+    )]
+    fn ghosts_are_complete_and_unique_for_any_hop_count() {
+        for decomp in [
+            [1, 1, 1],
+            [2, 1, 1],
+            [4, 1, 1],
+            [1, 4, 1],
+            [2, 2, 1],
+            [2, 1, 3],
+        ] {
+            for periodic in [false, true] {
+                // Sub-domain width is 2 on a four-rank axis and 4 on a two-rank axis.
+                for ghost_cutoff in [1.5, 2.0, 3.0, 5.0, 7.5] {
+                    check_ghosts(GhostCase {
+                        decomp,
+                        periodic,
+                        ghost_cutoff,
+                        size: [8.0; 3],
+                        tilt_xy: 0.0,
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "many threaded cases over safe code; too slow under Miri"
+    )]
+    fn triclinic_ghosts_cover_the_skewed_halo() {
+        for decomp in [[2, 1, 1], [4, 1, 1], [2, 2, 1]] {
+            for ghost_cutoff in [1.0, 1.7, 3.0] {
+                check_ghosts(GhostCase {
+                    decomp,
+                    periodic: true,
+                    ghost_cutoff,
+                    size: [8.0; 3],
+                    tilt_xy: 2.5,
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn hop_count_agrees_when_subdomain_widths_differ_by_rounding() {
+        // 0.3 - 0.2 and 0.1 differ in the last bit, which straddles the two-hop limit.
+        check_ghosts(GhostCase {
+            decomp: [10, 1, 1],
+            periodic: true,
+            ghost_cutoff: 0.2,
+            size: [1.0; 3],
+            tilt_xy: 0.0,
+        });
     }
 }

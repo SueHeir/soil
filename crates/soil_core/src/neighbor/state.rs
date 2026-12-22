@@ -80,7 +80,7 @@ pub struct Neighbor {
     pub sorted_local_cell: Vec<u32>,
     /// Whether `sorted_local_cell` is valid for reuse in the next neighbor build.
     pub local_cells_valid: bool,
-    /// Cached `(2 * r * skin_fraction)^2` when all local atoms share one cutoff radius.
+    /// Cached `(2 * r * skin_fraction)^2` when all local and ghost atoms share one cutoff radius.
     pub cached_uniform_cutoff_sq: Option<f64>,
     /// Maximum pairwise cutoff cached by `neighbor_setup`.
     pub cached_max_cutoff: f64,

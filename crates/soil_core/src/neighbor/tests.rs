@@ -583,3 +583,51 @@ fn bin_neighbor_list_ignores_out_of_range_sorted_local_cell() {
     let pairs: Vec<(usize, usize)> = neigh.pairs(2).collect();
     assert_eq!(pairs, vec![(0, 1)]);
 }
+
+/// Pairs found on a rank owning `radii[0]` with `radii[1]` as its only ghost, 1.5 apart.
+fn pairs_with_ghost(radii: [f64; 2], kernel: NeighborDistanceKernel, newton: bool) -> usize {
+    let mut app = App::new();
+    let mut atom = Atom::new();
+    push_atom(&mut atom, 0, [9.5, 10.0, 10.0], radii[0]);
+    push_atom(&mut atom, 1, [11.0, 10.0, 10.0], radii[1]);
+    atom.nlocal = 1;
+    atom.nghost = 1;
+    atom.natoms = 2;
+    atom.is_ghost[1] = true;
+
+    let mut domain = crate::Domain::new();
+    domain.sub_domain_high = [10.0, 20.0, 20.0];
+    domain.sub_length = [10.0, 20.0, 20.0];
+
+    let mut neighbor = Neighbor::new();
+    neighbor.distance_kernel = kernel;
+    neighbor.newton = newton;
+    app.add_resource(atom);
+    app.add_resource(neighbor);
+    app.add_resource(domain);
+    app.add_resource(NeighborConfig::default());
+    app.add_resource(CurrentState(CommState::FullRebuild));
+    app.add_resource(crate::CommResource(Box::new(
+        crate::SingleProcessComm::new(),
+    )));
+    app.add_setup_system(neighbor_setup, ScheduleSetupSet::PostSetup);
+    app.add_update_system(bin_neighbor_list, ParticleSimScheduleSet::Neighbor);
+    app.organize_systems();
+    app.setup();
+    app.run();
+    let neighbor = app.get_resource_ref::<Neighbor>().unwrap();
+    neighbor.pairs(1).count()
+}
+
+#[test]
+fn ghosts_of_another_radius_disable_the_uniform_cutoff() {
+    for kernel in [NeighborDistanceKernel::Scalar, NeighborDistanceKernel::Simd] {
+        for newton in [true, false] {
+            // Contact range 2.2 reaches the ghost although twice the local radius does not.
+            assert_eq!(pairs_with_ghost([0.2, 2.0], kernel, newton), 1);
+            // Contact range 1.4 misses the ghost although twice the local radius reaches it.
+            assert_eq!(pairs_with_ghost([1.0, 0.4], kernel, newton), 0);
+            assert_eq!(pairs_with_ghost([0.8, 0.8], kernel, newton), 1);
+        }
+    }
+}

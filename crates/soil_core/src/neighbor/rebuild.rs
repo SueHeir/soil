@@ -3,7 +3,7 @@
 use grass_scheduler::prelude::*;
 
 use super::{real_to_f64, real_vec3, Neighbor};
-use crate::{Atom, CommResource, CommState};
+use crate::{Atom, CommResource, CommState, Real};
 
 /// Snapshots local positions and cutoff radii for displacement-based rebuild checks.
 pub(super) fn save_build_positions(atoms: &Atom, neighbor: &mut Neighbor) {
@@ -27,14 +27,17 @@ pub(super) fn save_build_positions(atoms: &Atom, neighbor: &mut Neighbor) {
     neighbor.steps_since_build = 0;
     neighbor.has_built = true;
 
-    let (min_skin, max_skin) =
-        atoms.cutoff_radius[..nlocal]
-            .iter()
-            .fold((f64::MAX, f64::MIN), |(mn, mx), &s| {
-                let sf = real_to_f64(s);
-                (mn.min(sf), mx.max(sf))
-            });
-    neighbor.cached_min_skin = min_skin;
+    let radius_range = |radii: &[Real]| {
+        radii.iter().fold((f64::MAX, f64::MIN), |(mn, mx), &s| {
+            let sf = real_to_f64(s);
+            (mn.min(sf), mx.max(sf))
+        })
+    };
+    let (local_min, local_max) = radius_range(&atoms.cutoff_radius[..nlocal]);
+    let (ghost_min, ghost_max) = radius_range(&atoms.cutoff_radius[nlocal..]);
+    neighbor.cached_min_skin = local_min;
+    // A ghost of another size needs the per-pair cutoff even when all local atoms are equal.
+    let (min_skin, max_skin) = (local_min.min(ghost_min), local_max.max(ghost_max));
     if (max_skin - min_skin).abs() < 1e-15 {
         let cutoff = 2.0 * min_skin * neighbor.skin_fraction;
         neighbor.cached_uniform_cutoff_sq = Some(cutoff * cutoff);
@@ -165,7 +168,6 @@ pub fn decide_rebuild(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Real;
 
     #[allow(clippy::unnecessary_cast)]
     fn real(v: f64) -> Real {

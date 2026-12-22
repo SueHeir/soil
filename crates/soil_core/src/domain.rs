@@ -447,7 +447,7 @@ impl Plugin for LoadBalancePlugin {
         app.add_resource(LoadBalanceCounter(0));
         app.add_update_system(
             load_balance_system.before(crate::DECIDE_REBUILD),
-            ParticleSimScheduleSet::PostInitialIntegration,
+            ParticleSimScheduleSet::PreExchange,
         );
     }
 }
@@ -504,10 +504,13 @@ fn install_domain(app: &mut App) {
         )
         .add_update_system(
             shrink_wrap.label(SHRINK_WRAP).before(crate::DECIDE_REBUILD),
-            ParticleSimScheduleSet::PostInitialIntegration,
+            ParticleSimScheduleSet::PreExchange,
         )
         .add_update_system(
-            pbc.label(PBC).run_if(in_state(CommState::FullRebuild)),
+            pbc.label(PBC)
+                .after(crate::DECIDE_REBUILD)
+                .after(crate::remove_ghost_atoms)
+                .run_if(in_state(CommState::FullRebuild)),
             ParticleSimScheduleSet::PreExchange,
         );
 }

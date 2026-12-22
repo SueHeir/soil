@@ -188,3 +188,36 @@ fn shrink_wrap_keeps_wrapping_the_periodic_axes() {
         }
     }
 }
+
+/// Moves every local atom along z, away from the middle of the box.
+fn spread(mut atoms: ResMut<Atom>) {
+    let nlocal = atoms.nlocal() as usize;
+    for pos in atoms.pos.iter_mut().take(nlocal) {
+        pos[2] += if pos[2] < (BOX / 2.0) as Real {
+            -0.01
+        } else {
+            0.01
+        };
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "slow, and has no unsafe code of its own")]
+fn shrink_wrap_covers_atoms_moved_late_in_the_step() {
+    let vel = [0.0; 3];
+    let particles = [3.0, 6.0].map(|z| Particle {
+        pos: [4.5, 4.5, z],
+        vel,
+    });
+    let mut app = build(&particles, "shrink-wrap", 0);
+    app.add_update_system(
+        |mut domain: ResMut<Domain>| domain.shrink_wrap_padding = 0.005,
+        ParticleSimScheduleSet::PreInitialIntegration,
+    );
+    app.add_update_system(spread, ParticleSimScheduleSet::PostInitialIntegration);
+    app.prepare();
+    for step in 1..=20 {
+        app.run();
+        assert_eq!(state(&app).len(), 2, "atoms left after step {step}");
+    }
+}

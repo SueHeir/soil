@@ -78,7 +78,7 @@ distance_kernel = "scalar""#,
                 .label(DECIDE_REBUILD)
                 .before(crate::remove_ghost_atoms)
                 .run_if(in_state(CommState::CommunicateOnly)),
-            ParticleSimScheduleSet::PostInitialIntegration,
+            ParticleSimScheduleSet::PreExchange,
         );
         app.add_update_system(
             sort_atoms_by_bin.label(SORT_ATOMS).before(crate::BORDERS),

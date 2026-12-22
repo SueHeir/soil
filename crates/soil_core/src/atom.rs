@@ -1611,7 +1611,7 @@ impl Plugin for AtomPlugin {
             .add_resource(AtomDataRegistry::new())
             .add_update_system(
                 remove_ghost_atoms.run_if(in_state(CommState::FullRebuild)),
-                ParticleSimScheduleSet::PostInitialIntegration,
+                ParticleSimScheduleSet::PreExchange,
             )
             .add_update_system(
                 zero_all_forces,

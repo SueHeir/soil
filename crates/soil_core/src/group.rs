@@ -243,6 +243,7 @@ fn register_static_membership(
         .unwrap_or_else(|error| panic!("{error}"))
         .into_iter()
         .flat_map(|stage| Config::from_table(stage).parse_array::<GroupDef>("group"))
+        .chain(config.parse_array::<GroupDef>("group"))
         .any(|def| def.is_static_region());
     if needed && registry.get::<StaticMembership>().is_none() {
         registry
@@ -990,6 +991,26 @@ dynamic = false
         app.start();
         assert_eq!(members(&app, "kept"), [0]);
         assert_eq!(members(&app, "moved"), [2]);
+    }
+
+    #[test]
+    fn overriding_the_group_list_in_every_stage_keeps_global_static_groups() {
+        let toml = r#"
+[[group]]
+name = "wall"
+region = { type = "block", min = [8, 0, 0], max = [10, 10, 10] }
+dynamic = false
+
+[[run]]
+steps = 1
+
+[[run.group]]
+name = "typed"
+type = [1]
+"#;
+        let mut app = static_group_app(toml);
+        app.start();
+        assert_eq!(members(&app, "wall"), [0]);
     }
 
     #[test]

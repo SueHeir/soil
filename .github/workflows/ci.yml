@@ -57,6 +57,13 @@ jobs:
             mpirun --oversubscribe -n "$ranks" target/release/examples/rank_differential
           done
 
+      - name: Run group_restart example on 1, 2 and 4 ranks
+        run: |
+          cargo build --release --example group_restart
+          for ranks in 1 2 4; do
+            mpirun --oversubscribe -n "$ranks" target/release/examples/group_restart
+          done
+
   precision:
     name: serial + precision modes (double / single / mixed)
     runs-on: ubuntu-latest

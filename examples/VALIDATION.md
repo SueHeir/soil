@@ -62,6 +62,13 @@ trajectories and static group membership must match a serial run for unequal
 radii, fixed and periodic boundaries, and cutoffs below and above the sub-domain
 width. The serial pair set is itself checked against brute force.
 
+## group_restart
+
+MPI restart test, run in CI on 1, 2 and 4 ranks: static region groups must keep
+their members when atoms change rank before and after a checkpoint, for
+unchanged, reordered, added, removed and edited groups, for checkpoints without
+membership, and with ranks that own no atoms.
+
 ## exchange_multihop_gate
 
 MPI release-build validation that a required two-rank atom migration stops with

@@ -511,7 +511,8 @@ def runSwap (g : Grid) (a : Axis) (d : Dir) (scanEnd : Rank g → Nat)
        periodicShift := Vec3.axisVec a (periodicSwap g r a d) }]
 
 /-- Execute both `-a` (`Dir.lo`) and `+a` (`Dir.hi`) swaps along axis `a`,
-    capturing `dim_scan_end` once before the pair (matching `borders` lines 1331-1469). -/
+    capturing the scan range once before the pair (matching the first hop of `borders`;
+    `rc ≤ subLen` makes later hops unnecessary). -/
 def runAxis (g : Grid) (a : Axis) (st : BorderState g) : BorderState g :=
   let dimScanEnd := fun r => (st.atoms r).length
   let stLo := runSwap g a .lo dimScanEnd st

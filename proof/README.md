@@ -7,7 +7,7 @@ Machine-checked Lean 4 proofs (zero `sorry`, standard Lean axioms only) of SOIL'
 | Module | Rust Anchor | Properties Proved |
 |---|---|---|
 | `SoilProof.Exchange` | `crates/soil_core/src/comm.rs`, `domain.rs` (`exchange`, `pbc`) | 6-face particle conservation, unique ownership across arbitrary `Px × Py × Pz` grids, multi-hop termination in `≤ max(Px, Py, Pz)` sweeps |
-| `SoilProof.Borders` | `crates/soil_core/src/comm.rs` (`borders`) | Sequential `X → Y → Z` halo completeness across all 26 neighboring subdomains (faces, edges, corners, periodic images) within `ghost_cutoff` |
+| `SoilProof.Borders` | `crates/soil_core/src/comm.rs` (`borders`) | Sequential `X → Y → Z` halo completeness across all 26 neighboring subdomains (faces, edges, corners, periodic images) within `ghost_cutoff`, for `ghost_cutoff` up to the sub-domain width (one hop per axis) |
 | `SoilProof.ForceEquiv` | `crates/soil_core/src/comm.rs` (`forward_comm`, `reverse_comm`, `forward_comm_overlap`) | Newton's 3rd law half-list + reverse `Z → Y → X` `reverse_comm` equals 1-rank serial force sums; overlap comm equivalence |
 | `SoilProof.NeighborList` | `crates/soil_core/src/neighbor/{rebuild,pair_list,csr}.rs` | Polydisperse Verlet skin criterion completeness (`disp_i < (skin − 1)·r_i`), half-list exact-once pair coverage |
 | `SoilProof.ParticleStore` | `crates/soil_core/src/atom.rs` (`ParticleStore`, `AtomDataRegistry`) | SoA column row-alignment across all structural ops, `0..nlocal` / `nlocal..nlocal+nghost` ownership partition, transactional rollback exactness |

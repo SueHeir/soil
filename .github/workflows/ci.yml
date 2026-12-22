@@ -50,6 +50,13 @@ jobs:
       - name: Run lj_dimer example
         run: cargo run --release --example lj_dimer
 
+      - name: Run rank_differential example on 1, 2 and 4 ranks
+        run: |
+          cargo build --release --example rank_differential
+          for ranks in 1 2 4; do
+            mpirun --oversubscribe -n "$ranks" target/release/examples/rank_differential
+          done
+
   precision:
     name: serial + precision modes (double / single / mixed)
     runs-on: ubuntu-latest

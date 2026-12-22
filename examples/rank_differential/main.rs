@@ -7,9 +7,9 @@ use grass_scheduler::prelude::*;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use soil_core::{
     finalize_mpi, Atom, AtomDataRegistry, AtomPlugin, CommResource, CommTopology,
-    CommunicationPlugin, Config, Domain, DomainPlugin, GroupPlugin, GroupRegistry, Neighbor,
-    NeighborPlugin, ParticleSimScheduleSet, ParticleStore, RunPlugin, ScheduleSetupSet,
-    SingleProcessComm, DOMAIN_READ_INPUT,
+    CommunicationPlugin, Config, Domain, DomainPlugin, GroupPlugin, GroupRegistry,
+    LoadBalancePlugin, Neighbor, NeighborPlugin, ParticleSimScheduleSet, ParticleStore, RunPlugin,
+    ScheduleSetupSet, SingleProcessComm, DOMAIN_READ_INPUT,
 };
 use soil_verlet::VelocityVerletPlugin;
 
@@ -28,6 +28,16 @@ enum Radii {
     Segregated,
 }
 
+/// What triggers neighbor rebuilds besides displacement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Trigger {
+    Displacement,
+    /// `sort_every = 7`.
+    ForcedSort,
+    /// Rebalance every 9 steps, starting from a density gradient along x.
+    LoadBalance,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Case {
     radii: Radii,
@@ -35,6 +45,7 @@ struct Case {
     /// Largest cutoff radius.
     radius: f64,
     newton: bool,
+    trigger: Trigger,
 }
 
 #[derive(Clone, Copy)]
@@ -48,7 +59,10 @@ fn particles(case: &Case) -> Vec<Particle> {
     let mut rng = StdRng::seed_from_u64(20261222);
     (0..ATOMS)
         .map(|_| {
-            let pos: [f64; 3] = std::array::from_fn(|_| rng.random_range(0.0..BOX));
+            let mut pos: [f64; 3] = std::array::from_fn(|_| rng.random_range(0.0..BOX));
+            if case.trigger == Trigger::LoadBalance {
+                pos[0] = BOX * (pos[0] / BOX).powf(1.3);
+            }
             let scale = match case.radii {
                 Radii::Mixed => rng.random_range(0.15..1.0),
                 Radii::Segregated if pos[0] < BOX / 2.0 => 0.2,
@@ -86,6 +100,13 @@ fn build(case: Case, decomp: [i32; 3], serial: bool) -> App {
         boundary, newton, ..
     } = case;
     let [px, py, pz] = decomp;
+    // Walls delete escaped atoms on rebuild steps, so there the serial run must sort too.
+    let sorts = !serial || boundary == "fixed";
+    let sort_every = if case.trigger == Trigger::ForcedSort && sorts {
+        7
+    } else {
+        0
+    };
     let mut app = App::new();
     app.add_resource(Config::from_str(&format!(
         r#"
@@ -105,6 +126,7 @@ processors_z = {pz}
 [neighbor]
 skin_fraction = {SKIN:?}
 newton = {newton}
+sort_every = {sort_every}
 
 [[group]]
 name = "slab"
@@ -119,6 +141,12 @@ dynamic = false
         .add_plugins(RunPlugin)
         .add_plugins(GroupPlugin)
         .add_plugins(VelocityVerletPlugin::new());
+    if case.trigger == Trigger::LoadBalance && !serial {
+        app.add_plugins(LoadBalancePlugin {
+            every: 9,
+            nbins: 48,
+        });
+    }
     if serial {
         app.add_resource(CommResource(Box::new(SingleProcessComm::new())));
     }
@@ -158,6 +186,8 @@ type Row = [f64; 8];
 struct Snapshot {
     pairs: Vec<Pair>,
     atoms: Vec<Row>,
+    /// Whether this step rebuilt the neighbor list.
+    rebuilt: bool,
 }
 
 fn pair(tags: [u32; 2], d: [f64; 3]) -> Pair {
@@ -215,7 +245,11 @@ fn snapshot(app: &App) -> Snapshot {
     pairs.sort_by_key(pair_key);
     let mut atoms = gather(&comm, rows);
     atoms.sort_by(|a, b| a[0].total_cmp(&b[0]));
-    Snapshot { pairs, atoms }
+    Snapshot {
+        pairs,
+        atoms,
+        rebuilt: neighbor.steps_since_build == 0,
+    }
 }
 
 /// Every pair image within the skinned cutoff, found without any neighbor machinery.
@@ -276,7 +310,7 @@ fn compare_pairs(pairs: &[Pair], reference: &[Pair], copies: usize) -> Result<()
     ))
 }
 
-fn compare_atoms(atoms: &[Row], reference: &[Row]) -> Result<f64, String> {
+fn compare_atoms(case: &Case, atoms: &[Row], reference: &[Row]) -> Result<f64, String> {
     if atoms.len() != reference.len() {
         return Err(format!("{} atoms, not {}", atoms.len(), reference.len()));
     }
@@ -289,8 +323,13 @@ fn compare_atoms(atoms: &[Row], reference: &[Row]) -> Result<f64, String> {
                 &b[..2]
             ));
         }
-        for (x, y) in a[2..].iter().zip(&b[2..]) {
-            worst = worst.max((x - y).abs() / y.abs().max(1.0));
+        for (column, (x, y)) in a.iter().zip(b).enumerate().skip(2) {
+            let mut error = (x - y).abs();
+            // The runs may wrap an atom at different steps.
+            if column < 5 && case.boundary == "periodic" {
+                error = error.min((error - BOX).abs());
+            }
+            worst = worst.max(error / y.abs().max(1.0));
         }
     }
     if worst > TOLERANCE {
@@ -334,7 +373,7 @@ fn run_case(case: Case, decomp: [i32; 3]) -> Result<Report, String> {
         } else {
             report.migrated |= tags != first_tags;
         }
-        if step % COMPARE_EVERY != 0 {
+        if case.trigger == Trigger::Displacement && step % COMPARE_EVERY != 0 {
             continue;
         }
         let measured = snapshot(&parallel);
@@ -350,10 +389,16 @@ fn run_case(case: Case, decomp: [i32; 3]) -> Result<Report, String> {
                     .map_err(|e| format!("serial against brute force: {e}"))?;
                 report.pairs = exact.len() / 2;
             }
-            compare_pairs(&measured.pairs, &reference.pairs, copies)?;
-            report.error = report
-                .error
-                .max(compare_atoms(&measured.atoms, &reference.atoms)?);
+            if case.trigger == Trigger::Displacement {
+                compare_pairs(&measured.pairs, &reference.pairs, copies)?;
+            } else if measured.rebuilt {
+                let exact = brute_force_pairs(&case, &measured.atoms);
+                compare_pairs(&measured.pairs, &exact, copies)?;
+            }
+            report.error =
+                report
+                    .error
+                    .max(compare_atoms(&case, &measured.atoms, &reference.atoms)?);
             Ok(())
         })()
         .map_err(|e: String| format!("step {step}: {e}"));
@@ -390,29 +435,40 @@ fn main() -> ExitCode {
             for boundary in ["fixed", "periodic"] {
                 for radii in [Radii::Mixed, Radii::Segregated] {
                     for newton in [true, false] {
-                        let case = Case {
-                            radii,
-                            boundary,
-                            radius: fraction * width / (2.0 * SKIN),
-                            newton,
-                        };
-                        let label = format!(
-                            "{decomp:?} cutoff {reach} width, {boundary}, {radii:?}, newton={newton}"
-                        );
-                        match run_case(case, decomp) {
-                            Ok(report) => {
-                                migrated |= report.migrated;
-                                if rank != 0 {
-                                    continue;
-                                }
-                                println!(
-                                    "RESULT ok   {label}: hops={:?} pairs={} error={:.1e}",
-                                    report.hops, report.pairs, report.error
-                                );
+                        for trigger in [
+                            Trigger::Displacement,
+                            Trigger::ForcedSort,
+                            Trigger::LoadBalance,
+                        ] {
+                            // `exchange` misroutes atoms if a periodic sub-domain exceeds half the box.
+                            if trigger == Trigger::LoadBalance && decomp[0] < 4 {
+                                continue;
                             }
-                            Err(error) => {
-                                failures += 1;
-                                println!("RESULT FAIL {label}: {error}");
+                            let case = Case {
+                                radii,
+                                boundary,
+                                radius: fraction * width / (2.0 * SKIN),
+                                newton,
+                                trigger,
+                            };
+                            let label = format!(
+                                "{decomp:?} cutoff {reach} width, {boundary}, {radii:?}, newton={newton}, {trigger:?}"
+                            );
+                            match run_case(case, decomp) {
+                                Ok(report) => {
+                                    migrated |= report.migrated;
+                                    if rank != 0 {
+                                        continue;
+                                    }
+                                    println!(
+                                        "RESULT ok   {label}: hops={:?} pairs={} error={:.1e}",
+                                        report.hops, report.pairs, report.error
+                                    );
+                                }
+                                Err(error) => {
+                                    failures += 1;
+                                    println!("RESULT FAIL {label}: {error}");
+                                }
                             }
                         }
                     }

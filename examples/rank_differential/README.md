@@ -6,13 +6,20 @@ one. Each rank count runs every combination of
 - radii that are mixed, or segregated so that single ranks see one size only;
 - fixed and periodic boundaries;
 - a largest cutoff below and above the sub-domain width (one hop and several);
-- half (`newton = true`) and full neighbor lists.
+- half (`newton = true`) and full neighbor lists;
+- rebuilds triggered by displacement only, also by a forced sort every 7 steps,
+  and also by load balancing every 9 steps (4×1×1 grid only).
 
 Every five steps of a 60-step run with a linear repulsion, the test compares the
 gathered neighbor pairs, including periodic images, with the serial run. Each
 pair must appear exactly once (twice in full lists). Positions and forces must
 agree within `1e-9`, and a static region group must keep its members while
 atoms change rank. The first serial pair set is checked against brute force.
+
+The serial run never rebalances, and it sorts only between fixed walls, where
+atoms leave the run on rebuild steps. The forced-sort and load-balance cases
+compare positions and forces every step, and check the pairs against brute force
+at every rebuild.
 
 ```sh
 cargo build --release --example rank_differential

@@ -214,6 +214,12 @@ pub trait AtomData: Any {
     fn reverse_comm_size(&self) -> usize {
         0
     }
+    /// Whether [`AtomDataRegistry::pack_all_for_restart`] includes this extension.
+    ///
+    /// An excluded extension gets default rows when a restart file is loaded.
+    fn in_restart_buffers(&self) -> bool {
+        true
+    }
 }
 
 /// Why an [`AtomData`] extension could not be registered.
@@ -656,10 +662,11 @@ impl AtomDataRegistry {
     }
 
     /// Pack all local atoms for restart file serialization.
-    /// Returns one `Vec<f64>` per registered extension.
+    /// Returns one `Vec<f64>` per extension with [`AtomData::in_restart_buffers`].
     pub fn pack_all_for_restart(&self, nlocal: usize) -> Vec<Vec<f64>> {
         self.stores
             .iter()
+            .filter(|(_, cell)| cell.borrow().in_restart_buffers())
             .map(|(_, cell)| {
                 let store = cell.borrow();
                 let mut buf = Vec::new();
@@ -673,14 +680,23 @@ impl AtomDataRegistry {
 
     /// Decode an exact restart row count, rejecting under- and over-consumption.
     fn unpack_restart_rows(&self, expected_rows: usize, buffers: &[Vec<f64>]) -> bool {
-        if buffers.len() != self.stores.len() {
-            return false;
-        }
-        for ((_, cell), buf) in self.stores.iter().zip(buffers) {
+        let mut buffers = buffers.iter();
+        for (_, cell) in &self.stores {
             let mut store = cell.borrow_mut();
             // SAFETY: called inside `ParticleStore::replace_from_restart`, which
             // snapshots extensions and restores them on any failure.
             unsafe { store.truncate(0) };
+            if !store.in_restart_buffers() {
+                for _ in 0..expected_rows {
+                    // SAFETY: called inside `ParticleStore::replace_from_restart`, which
+                    // validates row counts and restores the snapshot on failure.
+                    unsafe { store.push_default() };
+                }
+                continue;
+            }
+            let Some(buf) = buffers.next() else {
+                return false;
+            };
             let mut pos = 0;
             for _ in 0..expected_rows {
                 // SAFETY: called inside `ParticleStore::replace_from_restart`, which
@@ -695,7 +711,7 @@ impl AtomDataRegistry {
                 return false;
             }
         }
-        self.validate_rows(expected_rows)
+        buffers.next().is_none() && self.validate_rows(expected_rows)
     }
 }
 

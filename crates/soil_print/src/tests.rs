@@ -1,5 +1,5 @@
 use super::*;
-use crate::restart::{write_restart_inner, RestartData};
+use crate::restart::{serialization::read_bincode, write_restart_inner, RestartData};
 use crate::thermo::{capitalize, default_columns, parse_thermo_column, print_thermo, setup_thermo};
 use grass_app::prelude::*;
 use grass_scheduler::{Res, Scheduler};
@@ -585,11 +585,33 @@ fn substrate_restart_and_migration_roundtrip() {
     substrate_migration_across_domain_boundary_bit_identical();
 }
 
-/// Two atoms inside a static region group, one outside; checkpoints go to `output_dir`.
-fn static_group_restart_app(output_dir: &str, read: bool, print_first: bool) -> App {
-    let mut app = App::new();
-    app.add_resource(Config::from_str(&format!(
-        r#"
+const GROUP_A: &str = r#"
+[[group]]
+name = "A"
+region = { type = "block", min = [8, 0, 0], max = [10, 10, 10] }
+dynamic = false
+"#;
+
+const GROUP_B: &str = r#"
+[[group]]
+name = "B"
+region = { type = "block", min = [0, 0, 0], max = [2, 10, 10] }
+dynamic = false
+"#;
+
+const TYPED_GROUP: &str = "[[group]]\nname = \"typed\"\ntype = [0]\n";
+
+struct GroupRestart {
+    output_dir: std::path::PathBuf,
+    format: &'static str,
+    print_first: bool,
+}
+
+impl GroupRestart {
+    fn app(&self, read: bool, groups: &str) -> App {
+        let mut app = App::new();
+        app.add_resource(Config::from_str(&format!(
+            r#"
 [domain]
 x_high = 10.0
 y_high = 10.0
@@ -597,29 +619,78 @@ z_high = 10.0
 
 [restart]
 interval = 1
+format = "{}"
 read = {read}
-
-[[group]]
-name = "wall"
-region = {{ type = "block", min = [8, 0, 0], max = [10, 10, 10] }}
-dynamic = false
-"#
-    )));
-    app.add_resource(CommResource(Box::new(SingleProcessComm::new())));
-    app.add_resource(Input {
-        filename: "static-group-restart.toml".to_string(),
-        output_dir: Some(output_dir.to_string()),
-    });
-    app.add_plugins(AtomPlugin)
-        .add_plugins(DomainPlugin)
-        .add_plugins(NeighborPlugin)
-        .add_plugins(RunPlugin);
-    if print_first {
-        app.add_plugins(PrintPlugin).add_plugins(GroupPlugin);
-    } else {
-        app.add_plugins(GroupPlugin).add_plugins(PrintPlugin);
+{groups}"#,
+            self.format
+        )));
+        app.add_resource(CommResource(Box::new(SingleProcessComm::new())));
+        app.add_resource(Input {
+            filename: "static-group-restart.toml".to_string(),
+            output_dir: Some(self.output_dir.to_string_lossy().into_owned()),
+        });
+        app.add_plugins(AtomPlugin)
+            .add_plugins(DomainPlugin)
+            .add_plugins(NeighborPlugin)
+            .add_plugins(RunPlugin);
+        if self.print_first {
+            app.add_plugins(PrintPlugin).add_plugins(GroupPlugin);
+        } else {
+            app.add_plugins(GroupPlugin).add_plugins(PrintPlugin);
+        }
+        soil_core::register_atom_data_in_app(&mut app, GenericColumn::default());
+        app
     }
-    app
+
+    /// Checkpoints a run in which membership and position disagree.
+    ///
+    /// The groups select A = [0, 1] and B = [2] at setup; the final positions would select
+    /// A = [0, 3] and B = [1, 2].
+    fn write(&self, groups: &str) {
+        let mut app = self.app(false, groups);
+        for (tag, x) in [(0, 9.0), (1, 8.5), (2, 1.0)] {
+            push_tagged_atom(&app, tag, x);
+        }
+        app.prepare();
+        app.run();
+        push_tagged_atom(&app, 3, 9.5);
+        {
+            let atoms = app.resource_cell(std::any::TypeId::of::<Atom>()).unwrap();
+            let mut atoms = atoms.borrow_mut();
+            let atoms = atoms.downcast_mut::<Atom>().unwrap();
+            let i = atoms.tag.iter().position(|&tag| tag == 1).unwrap();
+            atoms.pos[i][0] = 1.5;
+        }
+        app.run();
+    }
+
+    /// Restarts and checks membership from the first force-free phase of the first step onwards.
+    fn read(&self, groups: &str, expected: &'static [(&'static str, &'static [u32])]) {
+        let mut app = self.app(true, groups);
+        app.add_update_system(
+            move |atoms: Res<Atom>, groups: Res<GroupRegistry>| {
+                for (name, tags) in expected {
+                    assert_eq!(member_tags(&atoms, &groups, name), *tags, "group {name}");
+                }
+            },
+            ParticleSimScheduleSet::PreInitialIntegration,
+        );
+        app.prepare();
+        app.run();
+        app.run();
+        let atoms = app.get_resource_ref::<Atom>().unwrap();
+        let registry = app.get_resource_ref::<AtomDataRegistry>().unwrap();
+        let column = registry.get::<GenericColumn>().unwrap();
+        assert_eq!(atoms.nlocal(), 4);
+        assert!(registry.validate_rows(atoms.len()));
+        for i in 0..4 {
+            assert_eq!(column.scalar[i], tag_scalar(atoms.tag[i]));
+        }
+    }
+}
+
+fn tag_scalar(tag: u32) -> f64 {
+    f64::from(tag) + 0.25
 }
 
 fn push_tagged_atom(app: &App, tag: u32, x: f64) {
@@ -634,20 +705,127 @@ fn push_tagged_atom(app: &App, tag: u32, x: f64) {
     atoms.tag[i] = tag;
     atoms.pos[i] = [x as Real, 5.0, 5.0];
     atoms.cutoff_radius[i] = 0.5;
+    registry.get_mut::<GenericColumn>().unwrap().scalar[i] = tag_scalar(tag);
 }
 
-fn wall_tags(app: &App) -> Vec<u32> {
-    let atoms = app.get_resource_ref::<Atom>().unwrap();
-    let groups = app.get_resource_ref::<GroupRegistry>().unwrap();
-    let wall = groups.expect("wall");
-    assert_eq!(wall.mask.len(), atoms.nlocal() as usize);
-    let mut tags: Vec<u32> = (0..wall.mask.len())
-        .filter(|&i| wall.mask[i])
+fn member_tags(atoms: &Atom, groups: &GroupRegistry, name: &str) -> Vec<u32> {
+    let group = groups.expect(name);
+    assert_eq!(group.mask.len(), atoms.nlocal() as usize);
+    let mut tags: Vec<u32> = (0..group.mask.len())
+        .filter(|&i| group.mask[i])
         .map(|i| atoms.tag[i])
         .collect();
-    assert_eq!(wall.count, tags.len());
+    assert_eq!(group.count, tags.len());
     tags.sort_unstable();
     tags
+}
+
+/// Runs `check` in both plugin orders and both checkpoint formats.
+fn for_each_group_restart(label: &str, check: impl Fn(&GroupRestart)) {
+    for print_first in [false, true] {
+        for format in ["bincode", "json"] {
+            let run = GroupRestart {
+                output_dir: std::env::temp_dir().join(format!(
+                    "soil_group_restart_{}_{label}_{print_first}_{format}",
+                    std::process::id()
+                )),
+                format,
+                print_first,
+            };
+            let _ = fs::remove_dir_all(&run.output_dir);
+            check(&run);
+            let _ = fs::remove_dir_all(&run.output_dir);
+        }
+    }
+}
+
+macro_rules! group_restart_tests {
+    ($($name:ident: $before:expr => $after:expr, $expected:expr;)*) => {$(
+        #[test]
+        #[cfg_attr(
+            miri,
+            ignore = "requires host filesystem access disabled under Miri isolation"
+        )]
+        fn $name() {
+            for_each_group_restart(stringify!($name), |run| {
+                run.write(&$before);
+                run.read(&$after, $expected);
+            });
+        }
+    )*};
+}
+
+group_restart_tests! {
+    unchanged_static_groups_keep_their_members:
+        [GROUP_A, GROUP_B].concat() => [GROUP_A, GROUP_B].concat(), &[("A", &[0, 1]), ("B", &[2])];
+    reordered_static_groups_keep_their_members:
+        [GROUP_A, GROUP_B].concat() => [GROUP_B, GROUP_A].concat(), &[("A", &[0, 1]), ("B", &[2])];
+    a_static_group_added_last_is_selected_at_restart:
+        GROUP_A => [GROUP_A, GROUP_B].concat(), &[("A", &[0, 1]), ("B", &[1, 2])];
+    a_static_group_added_first_is_selected_at_restart:
+        GROUP_A => [GROUP_B, GROUP_A].concat(), &[("A", &[0, 1]), ("B", &[1, 2])];
+    the_first_static_group_is_selected_at_restart:
+        "" => GROUP_A, &[("A", &[0, 3])];
+    removing_the_only_static_group_leaves_other_data_intact:
+        GROUP_A => "", &[("all", &[0, 1, 2, 3])];
+    removing_one_static_group_keeps_the_other:
+        [GROUP_A, GROUP_B].concat() => GROUP_B, &[("B", &[2])];
+    a_type_group_added_first_does_not_shift_static_groups:
+        [GROUP_A, GROUP_B].concat() => [TYPED_GROUP, GROUP_A, GROUP_B].concat(),
+        &[("typed", &[0, 1, 2, 3]), ("A", &[0, 1]), ("B", &[2])];
+    a_type_group_removed_does_not_shift_static_groups:
+        [TYPED_GROUP, GROUP_A, GROUP_B].concat() => [GROUP_A, GROUP_B].concat(),
+        &[("A", &[0, 1]), ("B", &[2])];
+    a_changed_region_is_selected_at_restart:
+        [GROUP_A, GROUP_B].concat() => [&GROUP_A.replace("[8,", "[9.2,"), GROUP_B].concat(),
+        &[("A", &[3]), ("B", &[2])];
+    a_changed_type_filter_is_selected_at_restart:
+        GROUP_A => GROUP_A.replace("dynamic", "type = [0]\ndynamic"), &[("A", &[0, 3])];
+    a_dynamic_group_made_static_is_selected_at_restart:
+        GROUP_A.replace("false", "true") => GROUP_A, &[("A", &[0, 3])];
+}
+
+#[test]
+fn bincode_reader_accepts_the_layout_without_static_groups_only_when_complete() {
+    let (src, src_reg) = build_source();
+    let mut data = RestartData::from_atoms(&src, &src_reg, 5);
+    let bytes = bincode::serialize(&data).unwrap();
+    // An empty list is one u64 length, so dropping it gives the layout of older checkpoints.
+    let older = &bytes[..bytes.len() - 8];
+    let read_back = read_bincode(older).unwrap();
+    assert!(read_back.static_groups.is_empty());
+    let (dst, dst_reg) = restore_from_restart(&read_back);
+    assert_restart_fields_bit_identical(&src, &src_reg, &dst, &dst_reg);
+
+    data.static_groups = vec![soil_core::StaticGroupRecord {
+        name: "wall".to_string(),
+        selection: String::new(),
+        members: vec![true; src.nlocal() as usize + 8],
+    }];
+    let bytes = bincode::serialize(&data).unwrap();
+    assert_eq!(
+        read_bincode(&bytes[..]).unwrap().static_groups,
+        data.static_groups
+    );
+    for missing in 1..bytes.len() - older.len() {
+        assert!(
+            read_bincode(&bytes[..bytes.len() - missing]).is_err(),
+            "{missing} bytes missing"
+        );
+    }
+}
+
+#[test]
+fn json_reader_accepts_a_checkpoint_without_static_groups() {
+    let (src, src_reg) = build_source();
+    let data = RestartData::from_atoms(&src, &src_reg, 5);
+    let mut json = serde_json::to_value(&data).unwrap();
+    json.as_object_mut()
+        .unwrap()
+        .remove("static_groups")
+        .unwrap();
+    let read_back: RestartData = serde_json::from_value(json).unwrap();
+    assert!(read_back.static_groups.is_empty());
 }
 
 #[test]
@@ -655,47 +833,32 @@ fn wall_tags(app: &App) -> Vec<u32> {
     miri,
     ignore = "requires host filesystem access disabled under Miri isolation"
 )]
-fn static_region_membership_survives_restart() {
-    for print_first in [false, true] {
-        let dir = std::env::temp_dir().join(format!(
-            "soil_static_group_restart_{}_{print_first}",
-            std::process::id()
-        ));
-        let dir_name = dir.to_string_lossy().into_owned();
-
-        let mut app = static_group_restart_app(&dir_name, false, print_first);
-        for (tag, x) in [(0, 9.0), (1, 8.5), (2, 1.0)] {
-            push_tagged_atom(&app, tag, x);
+fn a_restart_with_other_per_atom_columns_names_the_mismatch() {
+    for_each_group_restart("other_columns", |run| {
+        run.write(GROUP_A);
+        let file = format!("{}/restart", run.output_dir.to_string_lossy());
+        for entry in fs::read_dir(&file).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.to_string_lossy().into_owned();
+            let ext = if run.format == "json" { "json" } else { "bin" };
+            let mut data = crate::restart::read_restart_file(&name, ext).unwrap();
+            data.atom_data_buffers.push(vec![0.0; data.tag.len()]);
+            let config = RestartConfig {
+                interval: 1,
+                format: run.format.to_string(),
+                read: true,
+            };
+            write_restart_inner(&data, &file, data.total_cycle, 0, &config).unwrap();
         }
-        app.prepare();
-        app.run();
-        assert_eq!(wall_tags(&app), [0, 1]);
-
-        // Tag 1 leaves the region and tag 3 is inserted into it before the checkpoint.
-        push_tagged_atom(&app, 3, 9.5);
-        {
-            let atoms = app.resource_cell(std::any::TypeId::of::<Atom>()).unwrap();
-            let mut atoms = atoms.borrow_mut();
-            let atoms = atoms.downcast_mut::<Atom>().unwrap();
-            let i = atoms.tag.iter().position(|&tag| tag == 1).unwrap();
-            atoms.pos[i][0] = 2.0;
-        }
-        app.run();
-        assert_eq!(wall_tags(&app), [0, 1]);
-
-        let mut restarted = static_group_restart_app(&dir_name, true, print_first);
-        restarted.add_update_system(
-            |atoms: Res<Atom>, groups: Res<GroupRegistry>| {
-                let mask = &groups.expect("wall").mask;
-                assert_eq!(mask.len(), atoms.nlocal() as usize);
-                assert!((0..mask.len()).all(|i| mask[i] == (atoms.tag[i] < 2)));
-            },
-            ParticleSimScheduleSet::PreInitialIntegration,
+        let mut app = run.app(true, GROUP_A);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            app.prepare();
+        }))
+        .expect_err("mismatched columns must be refused");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("holds 2 per-atom data columns, but this run registers 1"),
+            "{message}"
         );
-        restarted.prepare();
-        restarted.run();
-        assert_eq!(restarted.get_resource_ref::<Atom>().unwrap().nlocal(), 4);
-        assert_eq!(wall_tags(&restarted), [0, 1], "print_first={print_first}");
-        let _ = fs::remove_dir_all(&dir);
-    }
+    });
 }

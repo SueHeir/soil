@@ -1,10 +1,12 @@
 use std::{
     fs::{self, File},
-    io::BufWriter,
+    io::{BufReader, BufWriter, Read},
 };
 
 use serde::{Deserialize, Serialize};
-use soil_core::{Accum, Atom, AtomDataRegistry, LocalAtomRows, Real};
+use soil_core::{
+    static_group_records, Accum, Atom, AtomDataRegistry, LocalAtomRows, Real, StaticGroupRecord,
+};
 
 use super::RestartConfig;
 
@@ -48,6 +50,9 @@ pub(crate) struct RestartData {
     pub(crate) ang_mom_z: Vec<f64>,
     #[serde(default)]
     pub(crate) quaternion: Vec<[f64; 4]>,
+    /// Last field, because bincode checkpoints written without it end here.
+    #[serde(default)]
+    pub(crate) static_groups: Vec<StaticGroupRecord>,
 }
 
 impl RestartData {
@@ -112,6 +117,7 @@ impl RestartData {
             ang_mom_y: Vec::new(),
             ang_mom_z: Vec::new(),
             quaternion: Vec::new(),
+            static_groups: static_group_records(atoms, registry),
         }
     }
 
@@ -168,4 +174,32 @@ pub(crate) fn write_restart_inner(
         }
     }
     Ok(())
+}
+
+/// Reads a checkpoint in either format, with or without the `static_groups` field.
+pub(crate) fn read_restart_file(filename: &str, ext: &str) -> Result<RestartData, String> {
+    let file = File::open(filename)
+        .map_err(|error| format!("failed to open restart file '{filename}': {error}"))?;
+    let reader = BufReader::new(file);
+    if ext == "json" {
+        serde_json::from_reader(reader)
+            .map_err(|error| format!("failed to parse restart JSON '{filename}': {error}"))
+    } else {
+        read_bincode(reader)
+            .map_err(|error| format!("failed to deserialize restart bincode '{filename}': {error}"))
+    }
+}
+
+/// Decodes a bincode checkpoint, reading a missing `static_groups` field as empty.
+pub(crate) fn read_bincode(reader: impl Read) -> Result<RestartData, String> {
+    const EMPTY_VEC: [u8; 8] = [0; 8];
+    let mut padding = EMPTY_VEC.as_slice();
+    let data: RestartData =
+        bincode::deserialize_from(reader.chain(&mut padding)).map_err(|error| error.to_string())?;
+    let field_is_missing = padding.is_empty() && data.static_groups.is_empty();
+    if padding.len() == EMPTY_VEC.len() || field_is_missing {
+        Ok(data)
+    } else {
+        Err("the file is truncated".to_string())
+    }
 }

@@ -1,13 +1,16 @@
-use std::{fs, fs::File};
+use std::fs;
 
 use grass_scheduler::prelude::*;
 use serde::Deserialize;
-use soil_core::{Atom, AtomDataRegistry, CommResource, Input, ParticleStore, RunConfig, RunState};
+use soil_core::{
+    restore_static_groups, Atom, AtomDataRegistry, CommResource, Input, ParticleStore, RunConfig,
+    RunState,
+};
 
 use crate::{dump::dump_atoms_inner, DumpConfig, DumpRegistry};
 
 pub(crate) mod serialization;
-pub(crate) use serialization::{write_restart_inner, RestartData};
+pub(crate) use serialization::{read_restart_file, write_restart_inner, RestartData};
 
 fn default_restart_format() -> String {
     "bincode".to_string()
@@ -84,16 +87,7 @@ pub fn preflight_restart_input(
         return Ok(());
     };
     let filename = format!("{base_dir}/restart_{step}_rank{}.{ext}", comm.rank());
-    let file = File::open(&filename)
-        .map_err(|error| format!("failed to open restart file '{filename}': {error}"))?;
-    if ext == "json" {
-        serde_json::from_reader::<_, RestartData>(std::io::BufReader::new(file))
-            .map_err(|error| format!("failed to parse restart JSON '{filename}': {error}"))?;
-    } else {
-        bincode::deserialize_from::<_, RestartData>(std::io::BufReader::new(file)).map_err(
-            |error| format!("failed to deserialize restart bincode '{filename}': {error}"),
-        )?;
-    }
+    read_restart_file(&filename, ext)?;
     Ok(())
 }
 
@@ -236,17 +230,18 @@ pub fn read_restart(
         println!("Restart: reading from {}", filename);
     }
 
-    let file = File::open(&filename).unwrap_or_else(|e| {
-        panic!("restart file disappeared after startup validation '{filename}': {e}")
-    });
-    let data: RestartData = match ext {
-        "json" => serde_json::from_reader(std::io::BufReader::new(file)).unwrap_or_else(|e| {
-            panic!("restart JSON changed after startup validation '{filename}': {e}")
-        }),
-        _ => bincode::deserialize_from(std::io::BufReader::new(file)).unwrap_or_else(|e| {
-            panic!("restart binary changed after startup validation '{filename}': {e}")
-        }),
-    };
+    let data = read_restart_file(&filename, ext)
+        .unwrap_or_else(|error| panic!("restart input changed after startup validation: {error}"));
+
+    let (saved, registered) = (
+        data.atom_data_buffers.len(),
+        registry.pack_all_for_restart(0).len(),
+    );
+    assert!(
+        saved == registered,
+        "restart file '{filename}' holds {saved} per-atom data columns, but this run registers \
+         {registered}; restart with the plugins and SOIL version that wrote it"
+    );
 
     let n = data.tag.len();
     let natoms = data.natoms;
@@ -257,6 +252,8 @@ pub fn read_restart(
     ParticleStore::new(&mut atoms, &registry)
         .replace_from_restart_rows(natoms, dt, rows, &data.atom_data_buffers)
         .unwrap_or_else(|error| panic!("restart particle-store import failed: {error}"));
+    restore_static_groups(&data.static_groups, &atoms, &registry)
+        .unwrap_or_else(|error| panic!("restart file '{filename}': {error}"));
 
     run_state.total_cycle = total_cycle;
     if rank == 0 {

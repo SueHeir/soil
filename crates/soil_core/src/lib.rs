@@ -35,7 +35,10 @@ pub use atom::*;
 pub use bond::*;
 pub use comm::*;
 pub use domain::*;
-pub use group::{group_includes, Group, GroupDef, GroupLookupError, GroupPlugin, GroupRegistry};
+pub use group::{
+    group_includes, restore_static_groups, static_group_records, Group, GroupDef, GroupLookupError,
+    GroupPlugin, GroupRegistry, StaticGroupRecord,
+};
 pub use input::{load_toml, print_banner, Config, Input, InputPlugin};
 pub use partition::ParticlePartitionDirectory;
 pub use query::*;

@@ -4,12 +4,12 @@ use std::{any::Any, error::Error, fmt};
 
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     apply_permutation_in_place, precision::real_to_f64, stage_tables, Atom, AtomData,
-    AtomDataRegistry, Config, ParticleSimScheduleSet, Region, RunState, ScheduleSetupSet,
-    StageOverrides,
+    AtomDataRegistry, CommBackend, Config, ParticleSimScheduleSet, Region, RunState,
+    ScheduleSetupSet, StageOverrides,
 };
 
 // ── Config ──────────────────────────────────────────────────────────────────
@@ -30,8 +30,10 @@ pub struct GroupDef {
     /// Defaults to `true` if a region is set, `false` otherwise.
     ///
     /// A static region group keeps the atoms it selected when it was defined, wherever they
-    /// move; atoms inserted later never join it. A group without a region always follows each
-    /// atom's current type, so later insertions of that type do join.
+    /// move; atoms inserted later never join it. A restart restores its members if its name and
+    /// filters are unchanged, and otherwise selects them from the restarted positions. A group
+    /// without a region always follows each atom's current type, so later insertions of that
+    /// type do join.
     #[serde(default)]
     pub dynamic: Option<bool>,
 }
@@ -45,6 +47,26 @@ impl GroupDef {
 
     fn is_static_region(&self) -> bool {
         self.region.is_some() && !self.is_dynamic()
+    }
+
+    /// Canonical text of the type and region filters; equal text selects the same atoms.
+    fn selection(&self) -> String {
+        #[derive(Serialize)]
+        struct Selection<'a> {
+            #[serde(rename = "type")]
+            atom_types: Option<Vec<u32>>,
+            region: Option<&'a Region>,
+        }
+        let atom_types = self.atom_types.clone().map(|mut types| {
+            types.sort_unstable();
+            types.dedup();
+            types
+        });
+        toml::to_string(&Selection {
+            atom_types,
+            region: self.region.as_ref(),
+        })
+        .unwrap_or_else(|error| panic!("group '{}' cannot be written as TOML: {error}", self.name))
     }
 }
 
@@ -170,16 +192,121 @@ pub fn group_includes(mask: Option<&[bool]>, i: usize) -> bool {
 
 // ── Static region membership ────────────────────────────────────────────────
 
-/// Bit 0 belongs to the built-in "all" group, so it is free to mark rows already classified.
-const CLASSIFIED: u64 = 1;
+/// Bit 0 belongs to the built-in "all" group, so it is free to mark rows loaded from a checkpoint.
+const RESTORED: u64 = 1;
 
 /// Bits that survive the `f64` transport of [`AtomData::pack`] exactly.
 const MEMBERSHIP_BITS: usize = f64::MANTISSA_DIGITS as usize;
 
-/// Per-atom static region membership; bit `g` refers to `GroupRegistry::groups[g]`.
+/// Per-atom membership in the static region groups named by `labels`.
 #[derive(Clone, Default)]
 struct StaticMembership {
     bits: Vec<u64>,
+    labels: Vec<MembershipLabel>,
+    /// Whether a checkpoint was loaded that [`settle_restored_groups`] has not handled yet.
+    restored: bool,
+}
+
+/// Group that owns one bit of [`StaticMembership`].
+#[derive(Clone)]
+struct MembershipLabel {
+    bit: usize,
+    name: String,
+    selection: String,
+}
+
+impl StaticMembership {
+    /// Assigns bit `g` to `GroupRegistry::groups[g]`.
+    fn label(&mut self, groups: &GroupRegistry) {
+        self.labels = groups
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| group.def.is_static_region())
+            .map(|(bit, group)| MembershipLabel {
+                bit,
+                name: group.name.clone(),
+                selection: group.def.selection(),
+            })
+            .collect();
+    }
+}
+
+/// Checkpoint record of one static region group on one rank.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct StaticGroupRecord {
+    /// Group name.
+    pub name: String,
+    /// Canonical TOML text of the type and region filters that selected the members.
+    pub selection: String,
+    /// Membership of each local atom, in row order.
+    pub members: Vec<bool>,
+}
+
+/// Returns the membership of every static region group for a checkpoint of the local atoms.
+pub fn static_group_records(atoms: &Atom, registry: &AtomDataRegistry) -> Vec<StaticGroupRecord> {
+    let Some(membership) = registry.get::<StaticMembership>() else {
+        return Vec::new();
+    };
+    let local = &membership.bits[..atoms.nlocal as usize];
+    membership
+        .labels
+        .iter()
+        .map(|label| StaticGroupRecord {
+            name: label.name.clone(),
+            selection: label.selection.clone(),
+            members: local
+                .iter()
+                .map(|bits| bits >> label.bit & 1 == 1)
+                .collect(),
+        })
+        .collect()
+}
+
+/// Hands checkpointed membership to [`GroupPlugin`] after a restart replaced the local atoms.
+///
+/// Pass an empty slice if the checkpoint holds no membership. By the first step, groups with an
+/// unchanged name and selection get their members back; the others select from current positions.
+pub fn restore_static_groups(
+    records: &[StaticGroupRecord],
+    atoms: &Atom,
+    registry: &AtomDataRegistry,
+) -> Result<(), String> {
+    let nlocal = atoms.nlocal as usize;
+    if let Some(record) = records.iter().find(|r| r.members.len() != nlocal) {
+        return Err(format!(
+            "static region group '{}' has {} membership rows for {nlocal} atoms",
+            record.name,
+            record.members.len()
+        ));
+    }
+    if records.len() >= MEMBERSHIP_BITS {
+        return Err(format!(
+            "{} static region groups exceed the limit of {}",
+            records.len(),
+            MEMBERSHIP_BITS - 1
+        ));
+    }
+    let Some(mut membership) = registry.get_mut::<StaticMembership>() else {
+        return Ok(());
+    };
+    for (i, bits) in membership.bits[..nlocal].iter_mut().enumerate() {
+        *bits = RESTORED;
+        for (s, record) in records.iter().enumerate() {
+            *bits |= u64::from(record.members[i]) << (s + 1);
+        }
+    }
+    membership.labels = records
+        .iter()
+        .enumerate()
+        .map(|(s, record)| MembershipLabel {
+            bit: s + 1,
+            name: record.name.clone(),
+            selection: record.selection.clone(),
+        })
+        .collect();
+    membership.restored = true;
+    Ok(())
 }
 
 impl AtomData for StaticMembership {
@@ -231,6 +358,10 @@ impl AtomData for StaticMembership {
     ) {
         apply_permutation_in_place(&mut self.bits, perm, n, visited);
     }
+    /// Checkpoints use [`StaticGroupRecord`], which does not depend on the order of the groups.
+    fn in_restart_buffers(&self) -> bool {
+        false
+    }
 }
 
 /// Registers the membership column before atoms exist, so insertion and restart both carry it.
@@ -253,38 +384,97 @@ fn register_static_membership(
 }
 
 /// Records which local atoms are in each static region group listed in `defined`.
-///
-/// With `keep_classified`, rows restored from a checkpoint retain their saved membership.
 fn classify_static_groups(
     groups: &GroupRegistry,
     atoms: &Atom,
     registry: &AtomDataRegistry,
     defined: &[usize],
-    keep_classified: bool,
 ) {
     let Some(mut membership) = registry.get_mut::<StaticMembership>() else {
         return;
     };
-    for i in 0..atoms.nlocal as usize {
-        let bits = &mut membership.bits[i];
-        if keep_classified && *bits & CLASSIFIED != 0 {
+    for &g in defined {
+        let def = &groups.groups[g].def;
+        if !def.is_static_region() {
             continue;
         }
-        *bits |= CLASSIFIED;
-        for &g in defined {
-            let def = &groups.groups[g].def;
-            if !def.is_static_region() {
-                continue;
-            }
-            assert!(
-                g < MEMBERSHIP_BITS,
-                "static region group '{}' exceeds the limit of {MEMBERSHIP_BITS} groups",
-                def.name
-            );
+        for (i, bits) in membership.bits[..atoms.nlocal as usize]
+            .iter_mut()
+            .enumerate()
+        {
             *bits &= !(1 << g);
             *bits |= u64::from(evaluate_membership(def, atoms, i)) << g;
         }
     }
+    membership.label(groups);
+}
+
+/// Sets static region membership from a loaded checkpoint; returns `false` if there is none.
+///
+/// Collective: every rank decides alike for each group, and stops if the checkpoints disagree.
+fn settle_restored_groups(
+    groups: &GroupRegistry,
+    atoms: &Atom,
+    registry: &AtomDataRegistry,
+    comm: &dyn CommBackend,
+) -> bool {
+    let Some(mut membership) = registry.get_mut::<StaticMembership>() else {
+        return false;
+    };
+    let count_ranks = |flag: bool| comm.all_reduce_sum_f64(f64::from(u8::from(flag)));
+    let restored = std::mem::take(&mut membership.restored);
+    if count_ranks(restored) == 0.0 {
+        return false;
+    }
+    let nlocal = atoms.nlocal as usize;
+    // More ranks than checkpoint files leave the extra ranks empty and without a say.
+    let voters = count_ranks(restored || nlocal > 0);
+    let saved_labels = if restored {
+        std::mem::take(&mut membership.labels)
+    } else {
+        Vec::new()
+    };
+    membership.label(groups);
+
+    let mut sources = Vec::new();
+    for label in &membership.labels {
+        let name = &label.name;
+        let source = saved_labels
+            .iter()
+            .find(|saved| saved.name == *name && saved.selection == label.selection)
+            .map(|saved| saved.bit);
+        let holders = count_ranks(source.is_some());
+        let redefined = count_ranks(saved_labels.iter().any(|saved| saved.name == *name));
+        assert!(
+            holders == 0.0 || holders == voters,
+            "static region group '{name}' is in the restart files of only {holders} of {voters} \
+             ranks; restart every rank from files written by the same run at the same step"
+        );
+        if holders == 0.0 && comm.rank() == 0 {
+            let reason = if redefined > 0.0 {
+                "its definition differs from the checkpoint"
+            } else {
+                "the checkpoint has no static membership for it"
+            };
+            println!(
+                "Restart: group '{name}': {reason}; selecting members from the restarted positions"
+            );
+        }
+        sources.push((label.bit, source));
+    }
+
+    for (i, bits) in membership.bits[..nlocal].iter_mut().enumerate() {
+        let saved = *bits;
+        *bits = 0;
+        for &(g, source) in &sources {
+            let member = match source {
+                Some(bit) if saved & RESTORED != 0 => saved >> bit & 1 == 1,
+                _ => evaluate_membership(&groups.groups[g].def, atoms, i),
+            };
+            *bits |= u64::from(member) << g;
+        }
+    }
+    true
 }
 
 // ── Membership evaluation ───────────────────────────────────────────────────
@@ -306,13 +496,7 @@ fn evaluate_membership(def: &GroupDef, atoms: &Atom, i: usize) -> bool {
 
 fn rebuild_group_masks(groups: &mut GroupRegistry, atoms: &Atom, registry: &AtomDataRegistry) {
     let nlocal = atoms.nlocal as usize;
-    let mut membership = registry.get_mut::<StaticMembership>();
-    if let Some(membership) = membership.as_deref_mut() {
-        // An atom inserted after setup is classified as "in no static region group".
-        for bits in &mut membership.bits[..nlocal] {
-            *bits |= CLASSIFIED;
-        }
-    }
+    let membership = registry.get::<StaticMembership>();
     for (g, group) in groups.groups.iter_mut().enumerate() {
         group.mask.clear();
         if group.def.is_static_region() {
@@ -346,7 +530,7 @@ impl Plugin for GroupPlugin {
 # name = "mobile"
 # type = [1, 2]                                              # optional: match atom_type
 # region = { type = "block", min = [0, 0, 0], max = [5, 5, 5] }  # optional: spatial region
-# dynamic = false                                            # optional: lock region membership at setup; atoms inserted later never join (default: true if region set, false otherwise)"#,
+# dynamic = false                                            # optional: lock region membership at setup, also across restarts; atoms inserted later never join (default: true if region set, false otherwise)"#,
         )
     }
 
@@ -373,7 +557,7 @@ fn install_groups(app: &mut App) {
         )
         .add_setup_system(setup_groups, ScheduleSetupSet::PostSetup)
         .add_update_system(
-            rebuild_groups.run_if(stage_starts),
+            settle_groups.run_if(stage_starts),
             ParticleSimScheduleSet::Setup,
         )
         .add_update_system(rebuild_groups, ParticleSimScheduleSet::PreForce);
@@ -478,7 +662,30 @@ pub fn setup_groups(
     }
     // else: no group overrides in this stage, keep existing groups as-is
 
-    classify_static_groups(&groups, &atoms, &registry, &defined, index == 0);
+    for &g in &defined {
+        let def = &groups.groups[g].def;
+        assert!(
+            g < MEMBERSHIP_BITS || !def.is_static_region(),
+            "static region group '{}' is number {g} in the group list; static region groups must be \
+             among the first {}, so move it up",
+            def.name,
+            MEMBERSHIP_BITS - 1
+        );
+    }
+    if !settle_restored_groups(&groups, &atoms, &registry, &**comm) {
+        classify_static_groups(&groups, &atoms, &registry, &defined);
+    }
+    rebuild_group_masks(&mut groups, &atoms, &registry);
+}
+
+/// Applies a checkpoint loaded after [`setup_groups`] ran, then realigns the masks.
+fn settle_groups(
+    atoms: Res<Atom>,
+    registry: Res<AtomDataRegistry>,
+    comm: Res<crate::CommResource>,
+    mut groups: ResMut<GroupRegistry>,
+) {
+    settle_restored_groups(&groups, &atoms, &registry, &**comm);
     rebuild_group_masks(&mut groups, &atoms, &registry);
 }
 
@@ -496,6 +703,7 @@ pub fn rebuild_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ParticleStore;
     use grass_app::App;
 
     #[test]
@@ -1011,6 +1219,87 @@ type = [1]
         let mut app = static_group_app(toml);
         app.start();
         assert_eq!(members(&app, "wall"), [0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "static region group 'wall' is number 53 in the group list")]
+    fn a_static_group_beyond_the_limit_is_refused_without_atoms() {
+        let typed: String = (0..52)
+            .map(|i| format!("[[group]]\nname = \"t{i}\"\ntype = [1]\n"))
+            .collect();
+        let wall = "[[group]]\nname = \"wall\"\ndynamic = false\nregion = { type = \"sphere\", center = [0, 0, 0], radius = 1 }\n";
+        let mut app = static_group_app(&(typed + wall));
+        app.add_resource(Atom::new());
+        app.prepare();
+    }
+
+    #[test]
+    fn equal_filters_have_equal_selections() {
+        let region = Region::Union {
+            regions: vec![
+                Region::Block {
+                    min: [f64::NEG_INFINITY, 0.1, 0.0],
+                    max: [f64::INFINITY; 3],
+                },
+                Region::Sphere {
+                    center: [0.0; 3],
+                    radius: 1.0 / 3.0,
+                },
+            ],
+        };
+        let selection = |types, region| make_group_def("g", types, Some(region)).selection();
+        let reference = selection(Some(vec![1, 2]), region.clone());
+        assert_eq!(reference, selection(Some(vec![2, 1, 2]), region.clone()));
+        assert_ne!(reference, selection(Some(vec![1]), region.clone()));
+        assert_ne!(reference, selection(None, region));
+    }
+
+    #[test]
+    fn restored_membership_follows_rows_until_it_is_settled() {
+        let atoms = make_atom(&[(8.5, 5.0, 5.0), (5.5, 5.0, 5.0)], &[0, 0]);
+        let mut registry = AtomDataRegistry::new();
+        registry
+            .register_for_atoms(StaticMembership::default(), &atoms)
+            .unwrap();
+        let block = Region::Block {
+            min: [8.0, 0.0, 0.0],
+            max: [10.0; 3],
+        };
+        let mut wall = make_group_def("wall", None, Some(block));
+        wall.dynamic = Some(false);
+        let mut record = StaticGroupRecord {
+            name: "wall".to_string(),
+            selection: wall.selection(),
+            members: vec![false],
+        };
+        let error = restore_static_groups(&[record.clone()], &atoms, &registry).unwrap_err();
+        assert!(error.contains("'wall' has 1 membership rows for 2 atoms"));
+
+        record.members = vec![false, true];
+        restore_static_groups(&[record], &atoms, &registry).unwrap();
+        let mut atoms = atoms;
+        ParticleStore::new(&mut atoms, &registry)
+            .apply_permutation(&[1, 0], &mut Vec::new())
+            .unwrap();
+        let mut groups = GroupRegistry::new();
+        groups.groups.push(Group {
+            name: "all".to_string(),
+            def: make_group_def("all", None, None),
+            mask: Vec::new(),
+            count: 0,
+        });
+        groups.groups.push(Group {
+            name: "wall".to_string(),
+            def: wall,
+            mask: Vec::new(),
+            count: 0,
+        });
+        let comm = crate::SingleProcessComm::new();
+        assert!(settle_restored_groups(&groups, &atoms, &registry, &comm));
+        assert!(!settle_restored_groups(&groups, &atoms, &registry, &comm));
+        rebuild_group_masks(&mut groups, &atoms, &registry);
+        assert_eq!(atoms.tag[..], [1, 0]);
+        assert_eq!(groups.expect("wall").mask, [true, false]);
     }
 
     #[test]

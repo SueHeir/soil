@@ -58,7 +58,20 @@ use soil_print::PrintPlugin;
 app.add_plugins(PrintPlugin);
 ```
 
-Restart files automatically save and restore all `AtomData` extensions registered with the `AtomDataRegistry`.
+Restart files automatically save and restore all `AtomData` extensions registered with the `AtomDataRegistry`. A restart must register the same extensions in the same order; a different number of them is refused.
+
+### Groups across a restart
+
+The `[[group]]` list may change between writing and reading a restart file. Static region groups (`dynamic = false`) are matched by name and definition (types and region), not by position in the list:
+
+| Group in the restarted run | Members |
+|----------------------------|---------|
+| Same name and definition as in the file | the saved members, wherever they are now |
+| New, or its definition changed | selected from the restarted positions; the log names the group |
+| Any, and the file holds no membership (written before this was saved) | selected from the restarted positions; the log names the group |
+| Removed | ignored |
+
+Dynamic and type-only groups are always evaluated from the current atoms. Files of different ranks that disagree about a group stop the run. A later `[[run]]` stage that redefines a group saves the redefinition, while a restart begins at the first stage, so such a group counts as changed.
 
 ## License
 

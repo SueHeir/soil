@@ -1,13 +1,13 @@
 //! Spatial region primitives for groups, particle insertion, and wall definitions.
 
 use rand::Rng;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 const REGION_SAMPLE_ATTEMPT_LIMIT: usize = 10_000;
 
 /// Axis for cylinder orientation.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Axis {
     /// The x axis.
@@ -88,7 +88,7 @@ impl fmt::Display for RegionSampleError {
 impl std::error::Error for RegionSampleError {}
 
 /// Spatial region primitive deserialized from TOML by `type` tag.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Region {
     /// Axis-aligned rectangular box spanning `min` to `max` on each axis.

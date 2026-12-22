@@ -13,7 +13,7 @@ Provides foundational systems for particle-based simulations:
 - **Communication wiring** (`CommunicationPlugin`): ghost/border exchange and forward/reverse comm on top of `grass_mpi::CommBackend` (single-process fallback included)
 - **Neighbor lists** (`NeighborPlugin`): cell-list construction of pairwise neighbors
 - **Bond topology** (`BondStore`, `BondPlugin`): per-atom bond lists with 1-2/1-3 pair exclusions
-- **Groups** (`Group`, `GroupRegistry`, `GroupPlugin`): named atom subsets defined over types and regions. Membership follows the particle through sorting, migration and restart. A static region group (`dynamic = false`) keeps the atoms selected at setup, and atoms inserted later never join it; type-only groups include later insertions of that type
+- **Groups** (`Group`, `GroupRegistry`, `GroupPlugin`): named atom subsets defined over types and regions. Membership follows the particle through sorting, migration and restart. A static region group (`dynamic = false`) keeps the atoms selected at setup, and atoms inserted later never join it. A restart gives it back its members if its name and filters are unchanged, whatever the order of the `[[group]]` list; a new or edited group selects from the restarted positions, and the log names it. Static region groups must be among the first 52 groups; type-only groups include later insertions of that type
 - **Spatial regions** (`Region`): Block, Sphere, Cylinder, Cone, Plane, Union, Intersect with point-containment, random-point, and surface-distance queries
 - **Virial stress** (`VirialStress`, `VirialStressPlugin`): per-pair accumulation of the stress tensor
 - **Schedule phases** (`ParticleSimScheduleSet`): ordered system sets for the per-step particle loop

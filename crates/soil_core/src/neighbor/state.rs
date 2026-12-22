@@ -48,9 +48,9 @@ pub struct Neighbor {
     pub ghost_cutoff: f64,
     /// Smallest local cutoff radius cached at the last rebuild.
     pub cached_min_skin: f64,
-    /// Reorder local atoms by spatial bin every N steps (`0` = disabled).
+    /// Force a full rebuild, which reorders local atoms by spatial bin, every N steps (`0` = disabled).
     pub sort_every: usize,
-    /// Steps elapsed since the last spatial sort.
+    /// Steps elapsed since the last forced sort.
     pub sort_counter: usize,
     /// Reusable per-atom bin cell buffer.
     pub bin_atom_cell: Vec<u32>,
@@ -146,6 +146,11 @@ impl Neighbor {
             distance_kernel: NeighborDistanceKernel::Scalar,
             has_built: false,
         }
+    }
+
+    /// Whether the current step must rebuild because of `sort_every`.
+    pub(super) fn sort_due(&self) -> bool {
+        self.sort_every > 0 && self.sort_counter + 1 >= self.sort_every
     }
 }
 

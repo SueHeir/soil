@@ -166,7 +166,7 @@ pub struct Domain {
     pub boundary_type: [BoundaryType; 3],
     /// Shrink-wrap padding (`0.0` falls back to `ghost_cutoff`).
     pub shrink_wrap_padding: f64,
-    /// Set when domain or sub-domain bounds change; cleared after neighbor rebinning.
+    /// Set when domain or sub-domain bounds change to request a full rebuild; cleared by neighbor rebinning.
     pub bounds_changed: bool,
     /// Ghost atom communication cutoff (`0.0` uses per-atom `cutoff_radius * 4.0`).
     pub ghost_cutoff: f64,
@@ -430,7 +430,7 @@ fn load_balance_system(
     rebalance_x(&atoms, &mut domain, &**comm, cfg.nbins);
 }
 
-/// Registers periodic 1D x-axis dynamic load balancing at `PreExchange`.
+/// Registers periodic 1D x-axis dynamic load balancing ahead of the rebuild decision.
 pub struct LoadBalancePlugin {
     /// Rebalance every `every` steps (`0` disables).
     pub every: usize,
@@ -445,7 +445,10 @@ impl Plugin for LoadBalancePlugin {
             nbins: self.nbins,
         });
         app.add_resource(LoadBalanceCounter(0));
-        app.add_update_system(load_balance_system, ParticleSimScheduleSet::PreExchange);
+        app.add_update_system(
+            load_balance_system.before(crate::DECIDE_REBUILD),
+            ParticleSimScheduleSet::PostInitialIntegration,
+        );
     }
 }
 
@@ -500,13 +503,11 @@ fn install_domain(app: &mut App) {
             ScheduleSetupSet::Setup,
         )
         .add_update_system(
-            shrink_wrap.label(SHRINK_WRAP).before(PBC),
-            ParticleSimScheduleSet::PreExchange,
+            shrink_wrap.label(SHRINK_WRAP).before(crate::DECIDE_REBUILD),
+            ParticleSimScheduleSet::PostInitialIntegration,
         )
         .add_update_system(
-            pbc.requires(SHRINK_WRAP)
-                .label(PBC)
-                .run_if(in_state(CommState::FullRebuild)),
+            pbc.label(PBC).run_if(in_state(CommState::FullRebuild)),
             ParticleSimScheduleSet::PreExchange,
         );
 }
@@ -625,7 +626,7 @@ fn shrink_wrap_update_impl<T: Copy + Into<f64>>(
     changed
 }
 
-/// Update shrink-wrap boundaries each step at `PreExchange` before [`pbc`].
+/// Update shrink-wrap boundaries each step before [`decide_rebuild`](crate::decide_rebuild).
 pub fn shrink_wrap(atoms: Res<Atom>, mut domain: ResMut<Domain>) {
     shrink_wrap_update_impl(&mut domain, &atoms.pos, atoms.nlocal as usize);
 }

@@ -6,46 +6,34 @@ use super::grid::recompute_bins;
 use super::{real_vec3, Neighbor};
 use crate::{Atom, AtomDataRegistry, CommResource, CommState, Domain, ParticleStore};
 
-/// Reorders local atoms by spatial bin for cache locality and applies the permutation to registered extension columns.
+/// On full-rebuild steps, refreshes the bin grid and reorders local atoms and their extension columns by spatial bin.
 pub fn sort_atoms_by_bin(
     mut atoms: ResMut<Atom>,
     mut neighbor: ResMut<Neighbor>,
     comm: Res<CommResource>,
     registry: Res<AtomDataRegistry>,
     mut domain: ResMut<Domain>,
-    mut comm_state: ResMut<CurrentState<CommState>>,
+    comm_state: Res<CurrentState<CommState>>,
 ) {
-    if domain.bounds_changed {
-        recompute_bins(&mut neighbor, &domain, comm.size());
-        domain.bounds_changed = false;
-        comm_state.0 = CommState::FullRebuild;
-    }
-
-    // Increment before any early return so periodic_sort stays synchronized across MPI ranks.
-    neighbor.sort_counter += 1;
-    let periodic_sort = neighbor.sort_every > 0 && neighbor.sort_counter >= neighbor.sort_every;
-    if periodic_sort {
-        neighbor.sort_counter = 0;
-    }
-
-    let nlocal = atoms.nlocal as usize;
+    neighbor.sort_counter = if neighbor.sort_due() {
+        0
+    } else {
+        neighbor.sort_counter + 1
+    };
     neighbor.local_cells_valid = false;
-    if nlocal == 0 || neighbor.bin_total_cells == 0 || nlocal > atoms.pos.len() {
-        if periodic_sort {
-            let global_did_sort = comm.all_reduce_sum_f64(0.0);
-            if global_did_sort > 0.0 {
-                neighbor.last_build_pos.clear();
-                neighbor.last_build_radius.clear();
-                neighbor.has_built = false;
-                comm_state.0 = CommState::FullRebuild;
-            }
-        }
+
+    // Reordering invalidates ghost sendlists, and new bounds need wrapped and migrated atoms.
+    if comm_state.0 != CommState::FullRebuild {
         return;
     }
 
-    // Reordering invalidates ghost sendlists; only permute when `borders` will rebuild them.
-    let full_rebuild = matches!(comm_state.0, CommState::FullRebuild);
-    if !periodic_sort && !full_rebuild {
+    if domain.bounds_changed {
+        recompute_bins(&mut neighbor, &domain, comm.size());
+        domain.bounds_changed = false;
+    }
+
+    let nlocal = atoms.nlocal as usize;
+    if nlocal == 0 || neighbor.bin_total_cells == 0 || nlocal > atoms.pos.len() {
         return;
     }
 
@@ -125,16 +113,4 @@ pub fn sort_atoms_by_bin(
     neighbor.sort_pos_scratch = pos_scratch;
     neighbor.sort_radius_scratch = radius_scratch;
     neighbor.sorted_local_cell = sorted_local_cell;
-
-    // Synchronize across MPI ranks: if any rank permuted, all ranks must run `borders`.
-    if periodic_sort {
-        let local_did_sort = if already_sorted { 0.0 } else { 1.0 };
-        let global_did_sort = comm.all_reduce_sum_f64(local_did_sort);
-        if global_did_sort > 0.0 {
-            neighbor.last_build_pos.clear();
-            neighbor.last_build_radius.clear();
-            neighbor.has_built = false;
-            comm_state.0 = CommState::FullRebuild;
-        }
-    }
 }

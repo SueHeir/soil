@@ -3,7 +3,7 @@
 use grass_scheduler::prelude::*;
 
 use super::{real_to_f64, real_vec3, Neighbor};
-use crate::{Atom, CommResource, CommState, Real};
+use crate::{Atom, CommResource, CommState, Domain, Real};
 
 /// Snapshots local positions and cutoff radii for displacement-based rebuild checks.
 pub(super) fn save_build_positions(atoms: &Atom, neighbor: &mut Neighbor) {
@@ -145,18 +145,18 @@ fn needs_rebuild(atoms: &Atom, neighbor: &Neighbor, comm_state: &CurrentState<Co
     }
 }
 
-/// Checks rebuild criteria collectively across MPI ranks and switches `CommState` to `FullRebuild` if any rank triggers.
+/// Switches every rank to `FullRebuild`, before [`pbc`](crate::pbc) and migration, if any rank's rebuild trigger fires.
 pub fn decide_rebuild(
     atoms: Res<Atom>,
     mut neighbor: ResMut<Neighbor>,
+    domain: Res<Domain>,
     comm: Res<CommResource>,
     mut comm_state: ResMut<CurrentState<CommState>>,
 ) {
-    let local_needs = if needs_rebuild(&atoms, &neighbor, &comm_state) {
-        1.0
-    } else {
-        0.0
-    };
+    let needed = domain.bounds_changed
+        || neighbor.sort_due()
+        || needs_rebuild(&atoms, &neighbor, &comm_state);
+    let local_needs = if needed { 1.0 } else { 0.0 };
     let global_needs = comm.all_reduce_sum_f64(local_needs);
     if global_needs > 0.0 {
         comm_state.0 = CommState::FullRebuild;

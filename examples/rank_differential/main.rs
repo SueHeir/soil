@@ -182,11 +182,7 @@ fn gather<const N: usize>(comm: &CommResource, rows: Vec<[f64; N]>) -> Vec<[f64;
     let mut all = rows;
     for source in 1..comm.size() {
         let received = comm.recv_f64(source);
-        all.extend(
-            received
-                .chunks_exact(N)
-                .map(|c| <[f64; N]>::try_from(c).unwrap()),
-        );
+        all.extend_from_slice(received.as_chunks::<N>().0);
     }
     all
 }

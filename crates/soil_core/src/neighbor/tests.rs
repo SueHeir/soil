@@ -180,8 +180,8 @@ fn bin_neighbor_list_matches_reference() {
         }
         let start = neigh_bin.neighbor_offsets[i] as usize;
         let end = neigh_bin.neighbor_offsets[i + 1] as usize;
-        for k in start..end {
-            let j = neigh_bin.neighbor_indices[k] as usize;
+        for &j in &neigh_bin.neighbor_indices[start..end] {
+            let j = j as usize;
             let pair = if i < j { (i, j) } else { (j, i) };
             bin_pairs.push(pair);
         }
@@ -447,8 +447,8 @@ fn triclinic_bin_neighbor_list_matches_reference() {
         }
         let start = neigh.neighbor_offsets[i] as usize;
         let end = neigh.neighbor_offsets[i + 1] as usize;
-        for k in start..end {
-            let j = neigh.neighbor_indices[k] as usize;
+        for &j in &neigh.neighbor_indices[start..end] {
+            let j = j as usize;
             bin_pairs.push(if i < j { (i, j) } else { (j, i) });
         }
     }

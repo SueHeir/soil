@@ -356,6 +356,8 @@ struct BorderSwap {
     swap: usize,
     change_pos: [f64; 3],
     vel_offset: [f64; 3],
+    /// Halo depth (`0` = four cutoff radii per atom).
+    reach: f64,
     /// Rows eligible for sending: everything on the first hop, received ghosts on later hops.
     scan: Range<usize>,
 }
@@ -376,6 +378,42 @@ fn border_reach(domain: &Domain, dim: usize, cutoff: f64) -> f64 {
     cutoff * inflate
 }
 
+/// Farthest any rank's local atom lies beyond a face shared with another rank or image.
+fn max_excursion(
+    atoms: &Atom,
+    domain: &Domain,
+    topo: &CommTopology,
+    comm: &dyn CommBackend,
+) -> f64 {
+    let mut lowest = [f64::INFINITY; 3];
+    let mut highest = [f64::NEG_INFINITY; 3];
+    for &pos in &atoms.pos[..atoms.nlocal as usize] {
+        let mut p = pos.map(to_f64);
+        if domain.triclinic {
+            p = domain.x2lamda(p);
+        }
+        for dim in 0..3 {
+            lowest[dim] = lowest[dim].min(p[dim]);
+            highest[dim] = highest[dim].max(p[dim]);
+        }
+    }
+    let (low, high, scale) = if domain.triclinic {
+        (domain.sub_lamda_low, domain.sub_lamda_high, domain.size)
+    } else {
+        (domain.sub_domain_low, domain.sub_domain_high, [1.0; 3])
+    };
+    let mut excursion = 0.0f64;
+    for dim in 0..3 {
+        if topo.swap_directions[0][dim] != -1 {
+            excursion = excursion.max((low[dim] - lowest[dim]) * scale[dim]);
+        }
+        if topo.swap_directions[1][dim] != -1 {
+            excursion = excursion.max((highest[dim] - high[dim]) * scale[dim]);
+        }
+    }
+    -comm.all_reduce_min_f64(-excursion)
+}
+
 fn pack_border_atoms(
     atoms: &mut Atom,
     registry: &AtomDataRegistry,
@@ -387,7 +425,7 @@ fn pack_border_atoms(
 ) -> i32 {
     let mut count = 0i32;
     packed_indices.clear();
-    let ghost_cutoff = domain.ghost_cutoff;
+    let ghost_cutoff = params.reach;
     let use_fixed_cut = ghost_cutoff > 0.0;
     let dim = params.dim;
     let swap = params.swap;
@@ -1190,6 +1228,8 @@ pub fn forward_comm_overlap(
 }
 
 /// Rebuild ghost atoms by packing near-boundary atoms and exchanging them with neighbors.
+///
+/// The halo is `Domain::ghost_cutoff` deep, or deeper if local atoms outside their sub-domain need it.
 pub fn borders(
     comm: Res<CommResource>,
     mut topo: ResMut<CommTopology>,
@@ -1207,21 +1247,28 @@ pub fn borders(
         .begin_ghost_rebuild()
         .expect("borders found misaligned particle columns");
 
-    if topo.maxneed == [0, 0, 0] {
-        let decomp = comm.processor_decomposition();
-        for (dim, (&dec, &sub_len)) in decomp.iter().zip(domain.sub_length.iter()).enumerate() {
-            if dec == 1 {
-                topo.maxneed[dim] = 1;
-            } else {
-                let reach = border_reach(&domain, dim, domain.ghost_cutoff);
-                let hops = (reach / sub_len).ceil().max(1.0);
-                // Widths can differ in the last bit; every rank must post the same swaps.
-                topo.maxneed[dim] = -comm.all_reduce_min_f64(-hops) as i32;
-            }
+    // Both ranks of a pair must see it, although each atom may lie outside its sub-domain.
+    let pair_cutoff = neighbor.as_ref().map_or(0.0, |n| n.cached_max_cutoff);
+    let excursion = if pair_cutoff > 0.0 {
+        max_excursion(&atoms, &domain, &topo, &**comm)
+    } else {
+        0.0
+    };
+    let halo = domain.ghost_cutoff.max(pair_cutoff + excursion);
+    let hop_span = domain.ghost_cutoff.max(pair_cutoff + 2.0 * excursion);
+
+    if topo.maxneed == [0, 0, 0] || hop_span > domain.ghost_cutoff {
+        let known = topo.maxneed;
+        for (dim, &sub_len) in domain.sub_length.iter().enumerate() {
+            let hops = (border_reach(&domain, dim, hop_span) / sub_len)
+                .ceil()
+                .max(1.0);
+            // Widths can differ in the last bit; every rank must post the same swaps.
+            topo.maxneed[dim] = known[dim].max(-comm.all_reduce_min_f64(-hops) as i32);
         }
         if comm.rank() == 0 {
             for dim in 0..3 {
-                if topo.maxneed[dim] > 1 {
+                if topo.maxneed[dim] > known[dim].max(1) {
                     let dim_name = ["x", "y", "z"][dim];
                     println!(
                         "Comm: multi-hop ghost communication in dim {}: need={}",
@@ -1283,6 +1330,7 @@ pub fn borders(
                     swap,
                     change_pos: pbc_shift,
                     vel_offset: vel_shift,
+                    reach: halo,
                     scan: scan.clone(),
                 };
                 let count = pack_border_atoms(
@@ -1718,7 +1766,7 @@ pub fn exchange(
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1852,6 +1900,7 @@ mod tests {
             swap: 0,
             change_pos: [0.0; 3],
             vel_offset: [0.0; 3],
+            reach: domain.ghost_cutoff,
             scan: 0..6,
         };
         pack_border_atoms(
@@ -2177,7 +2226,7 @@ mod tests {
     use std::time::Duration;
 
     /// Thread-backed ranks joined by one ordered channel per (source, destination) pair.
-    struct ThreadComm {
+    pub(crate) struct ThreadComm {
         rank: i32,
         decomp: [i32; 3],
         to: Vec<Mutex<Sender<Vec<f64>>>>,
@@ -2185,7 +2234,7 @@ mod tests {
     }
 
     impl ThreadComm {
-        fn grid(decomp: [i32; 3]) -> Vec<Self> {
+        pub(crate) fn grid(decomp: [i32; 3]) -> Vec<Self> {
             let size = (decomp[0] * decomp[1] * decomp[2]) as usize;
             let mut ranks: Vec<Self> = (0..size)
                 .map(|rank| ThreadComm {

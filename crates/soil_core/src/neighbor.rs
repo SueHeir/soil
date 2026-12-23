@@ -38,4 +38,6 @@ fn real_vec3(v: [crate::Real; 3]) -> [f64; 3] {
 }
 
 #[cfg(test)]
+mod ownership_tests;
+#[cfg(test)]
 mod tests;

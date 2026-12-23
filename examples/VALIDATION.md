@@ -60,7 +60,8 @@ communication against the default f64 path.
 MPI differential test, run in CI on 1, 2 and 4 ranks: neighbor pairs, forces,
 trajectories and static group membership must match a serial run for unequal
 radii, fixed and periodic boundaries, and cutoffs below and above the sub-domain
-width. The serial pair set is itself checked against brute force.
+width, also when local atoms lie outside their sub-domain. The serial pair set
+is itself checked against brute force.
 
 ## group_restart
 

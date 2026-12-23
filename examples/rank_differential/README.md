@@ -7,6 +7,8 @@ one. Each rank count runs every combination of
 - fixed and periodic boundaries;
 - a largest cutoff below and above the sub-domain width (one hop and several);
 - half (`newton = true`) and full neighbor lists;
+- atoms inside the sub-domain of their rank, or displaced from the point that
+  decides their owner by up to 0.35 sub-domain widths, as in rigid bodies;
 - rebuilds triggered by displacement only, also by a forced sort every 7 steps,
   and also by load balancing every 9 steps (4×1×1 grid only).
 

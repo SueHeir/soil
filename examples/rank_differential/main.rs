@@ -6,10 +6,10 @@ use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use soil_core::{
-    finalize_mpi, Atom, AtomDataRegistry, AtomPlugin, CommResource, CommTopology,
+    finalize_mpi, Atom, AtomDataRegistry, AtomPlugin, CommResource, CommState, CommTopology,
     CommunicationPlugin, Config, Domain, DomainPlugin, GroupPlugin, GroupRegistry,
     LoadBalancePlugin, Neighbor, NeighborPlugin, ParticleSimScheduleSet, ParticleStore, RunPlugin,
-    ScheduleSetupSet, SingleProcessComm, DOMAIN_READ_INPUT,
+    ScheduleSetupSet, SingleProcessComm, DECIDE_REBUILD, DOMAIN_READ_INPUT, EXCHANGE, PBC,
 };
 use soil_verlet::VelocityVerletPlugin;
 
@@ -46,6 +46,8 @@ struct Case {
     radius: f64,
     newton: bool,
     trigger: Trigger,
+    /// Largest distance between an atom and the point that decides its owner.
+    displacement: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +79,31 @@ fn particles(case: &Case) -> Vec<Particle> {
             }
         })
         .collect()
+}
+
+/// Vector from the point that decides an atom's owner to the atom, as in a rigid body.
+fn owner_offset(tag: u32, displacement: f64) -> [f64; 3] {
+    let unit = [0.819172513, 0.671043607, 0.549700478].map(|g| (g * f64::from(tag + 1)) % 1.0);
+    unit.map(|u| (2.0 * u - 1.0) * displacement / 3f64.sqrt())
+}
+
+/// Moves local atoms by `sign` times their owner offset on rebuild steps, so that owner points
+/// are wrapped and migrated.
+fn shift_by_owner_offset(
+    displacement: f64,
+    sign: f64,
+) -> impl Fn(ResMut<Atom>, Res<CurrentState<CommState>>) {
+    move |mut atoms, state| {
+        if state.0 != CommState::FullRebuild {
+            return;
+        }
+        for i in 0..atoms.nlocal() as usize {
+            let offset = owner_offset(atoms.tag[i], displacement);
+            for (x, o) in atoms.pos[i].iter_mut().zip(offset) {
+                *x += sign * o;
+            }
+        }
+    }
 }
 
 fn linear_repulsion(mut atoms: ResMut<Atom>, neighbor: Res<Neighbor>) {
@@ -147,6 +174,18 @@ dynamic = false
             nbins: 48,
         });
     }
+    if case.displacement > 0.0 {
+        app.add_update_system(
+            shift_by_owner_offset(case.displacement, -1.0)
+                .after(DECIDE_REBUILD)
+                .before(PBC),
+            ParticleSimScheduleSet::PreExchange,
+        );
+        app.add_update_system(
+            shift_by_owner_offset(case.displacement, 1.0).after(EXCHANGE),
+            ParticleSimScheduleSet::Exchange,
+        );
+    }
     if serial {
         app.add_resource(CommResource(Box::new(SingleProcessComm::new())));
     }
@@ -164,7 +203,8 @@ dynamic = false
                     .expect("seed atom");
                 let i = atoms.len() - 1;
                 atoms.tag[i] = tag as u32;
-                atoms.pos[i] = p.pos;
+                let offset = owner_offset(atoms.tag[i], case.displacement);
+                atoms.pos[i] = std::array::from_fn(|d| p.pos[d] + offset[d]);
                 atoms.vel[i] = p.vel;
                 atoms.cutoff_radius[i] = p.radius;
             }
@@ -344,6 +384,19 @@ struct Report {
     error: f64,
     /// Whether this rank's set of owned atoms changed during the run.
     migrated: bool,
+    /// Whether this rank held a local atom outside its sub-domain at a rebuild.
+    outside: bool,
+}
+
+fn holds_outside_atom(app: &App) -> bool {
+    let atoms = app.get_resource_ref::<Atom>().unwrap();
+    let domain = app.get_resource_ref::<Domain>().unwrap();
+    let neighbor = app.get_resource_ref::<Neighbor>().unwrap();
+    neighbor.last_build_pos[..atoms.nlocal() as usize]
+        .iter()
+        .any(|p| {
+            (0..3).any(|d| p[d] < domain.sub_domain_low[d] || p[d] >= domain.sub_domain_high[d])
+        })
 }
 
 /// Runs the case in parallel and serially; only rank 0 sees gathered data and mismatches.
@@ -356,12 +409,14 @@ fn run_case(case: Case, decomp: [i32; 3]) -> Result<Report, String> {
         pairs: 0,
         error: 0.0,
         migrated: false,
+        outside: false,
     };
     let mut outcome = Ok(());
     let mut first_tags = Vec::new();
     for step in 0..STEPS {
         parallel.run();
         serial.run();
+        report.outside |= holds_outside_atom(&parallel);
         let tags = {
             let atoms = parallel.get_resource_ref::<Atom>().unwrap();
             let mut tags = atoms.tag[..atoms.nlocal() as usize].to_vec();
@@ -428,6 +483,7 @@ fn main() -> ExitCode {
 
     let mut failures = 0;
     let mut migrated = false;
+    let mut outside = false;
     for &decomp in decomps {
         // The largest cutoff is a fraction below or above the narrowest sub-domain.
         let width = BOX / decomp.into_iter().max().unwrap().max(2) as f64;
@@ -444,30 +500,34 @@ fn main() -> ExitCode {
                             if trigger == Trigger::LoadBalance && decomp[0] < 4 {
                                 continue;
                             }
-                            let case = Case {
-                                radii,
-                                boundary,
-                                radius: fraction * width / (2.0 * SKIN),
-                                newton,
-                                trigger,
-                            };
-                            let label = format!(
-                                "{decomp:?} cutoff {reach} width, {boundary}, {radii:?}, newton={newton}, {trigger:?}"
-                            );
-                            match run_case(case, decomp) {
-                                Ok(report) => {
-                                    migrated |= report.migrated;
-                                    if rank != 0 {
-                                        continue;
+                            for displacement in [0.0, 0.35 * width] {
+                                let case = Case {
+                                    radii,
+                                    boundary,
+                                    radius: fraction * width / (2.0 * SKIN),
+                                    newton,
+                                    trigger,
+                                    displacement,
+                                };
+                                let label = format!(
+                                    "{decomp:?} cutoff {reach} width, {boundary}, {radii:?}, newton={newton}, {trigger:?}, displaced by {displacement}"
+                                );
+                                match run_case(case, decomp) {
+                                    Ok(report) => {
+                                        migrated |= report.migrated;
+                                        outside |= displacement > 0.0 && report.outside;
+                                        if rank != 0 {
+                                            continue;
+                                        }
+                                        println!(
+                                            "RESULT ok   {label}: hops={:?} pairs={} error={:.1e}",
+                                            report.hops, report.pairs, report.error
+                                        );
                                     }
-                                    println!(
-                                        "RESULT ok   {label}: hops={:?} pairs={} error={:.1e}",
-                                        report.hops, report.pairs, report.error
-                                    );
-                                }
-                                Err(error) => {
-                                    failures += 1;
-                                    println!("RESULT FAIL {label}: {error}");
+                                    Err(error) => {
+                                        failures += 1;
+                                        println!("RESULT FAIL {label}: {error}");
+                                    }
                                 }
                             }
                         }
@@ -480,6 +540,10 @@ fn main() -> ExitCode {
     if size > 1 && !migrated {
         failures += 1;
         println!("RESULT FAIL no atom left rank {rank}, so migration was not exercised");
+    }
+    if !outside {
+        failures += 1;
+        println!("RESULT FAIL rank {rank} never held an atom outside its sub-domain");
     }
     if rank == 0 {
         println!("RESULT {failures} failing cases on {size} ranks");

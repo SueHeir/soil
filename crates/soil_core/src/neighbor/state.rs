@@ -28,9 +28,9 @@ pub struct Neighbor {
     pub pbc_box: [f64; 3],
     /// Periodic boundary flags per axis.
     pub pbc_flags: [bool; 3],
-    /// Full stencil of row-major cell offsets within cutoff.
+    /// Full stencil of ascending row-major cell offsets within cutoff.
     pub bin_stencil: Vec<i32>,
-    /// Forward-only stencil (`offset > 0`) for half neighbor lists.
+    /// Forward-only part (`offset > 0`) of `bin_stencil`.
     pub bin_stencil_forward: Vec<i32>,
     /// Full stencil excluding offset 0 for full neighbor lists.
     pub bin_stencil_nonself: Vec<i32>,
@@ -90,6 +90,8 @@ pub struct Neighbor {
     pub distance_kernel: NeighborDistanceKernel,
     /// Distinguishes a never-built neighbor state from one built with `nlocal == 0`.
     pub(super) has_built: bool,
+    /// Number of ghosts binned below each cell, with the total last.
+    pub(super) bin_ghosts_before: Vec<u32>,
 }
 
 impl Default for Neighbor {
@@ -145,6 +147,7 @@ impl Neighbor {
             newton: true,
             distance_kernel: NeighborDistanceKernel::Scalar,
             has_built: false,
+            bin_ghosts_before: Vec::new(),
         }
     }
 

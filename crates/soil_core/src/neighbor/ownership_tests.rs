@@ -37,7 +37,7 @@ const CASE: Case = Case {
     periodic: true,
     size: [8.0; 3],
     tilt_xy: 0.0,
-    newton: false,
+    newton: true,
     kernel: NeighborDistanceKernel::Scalar,
     sorted: true,
 };
@@ -288,7 +288,7 @@ fn displaced_atoms_match_brute_force_on_any_grid() {
     for decomp in [[1, 1, 1], [2, 1, 1], [4, 1, 1], [1, 2, 2], [2, 2, 2]] {
         for reach in [0.0, 0.3, 1.5] {
             for (periodic, tilt_xy) in [(true, 0.0), (false, 0.0), (true, 2.5)] {
-                for newton in [false] {
+                for newton in [true, false] {
                     let case = Case {
                         decomp,
                         periodic,
@@ -316,7 +316,7 @@ fn displaced_atoms_match_brute_force_on_any_grid() {
             }
         }
     }
-    assert!(check_all(cases) > 5_000);
+    assert!(check_all(cases) > 10_000);
 }
 
 #[test]

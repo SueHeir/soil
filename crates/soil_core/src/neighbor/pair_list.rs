@@ -33,6 +33,26 @@ impl NeighborIndexWriter {
         *self.ptr.add(self.len) = value;
         self.len += 1;
     }
+
+    /// Drops the entries from `first` on that `keep` rejects, preserving order.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `first <= self.len` and that `self.ptr` still points to the
+    /// allocation holding the pushed entries.
+    unsafe fn retain_from(&mut self, first: usize, keep: impl Fn(u32) -> bool) {
+        debug_assert!(first <= self.len);
+        // SAFETY: `push` initialized `first..self.len` inside the allocation behind `self.ptr`.
+        let tail = std::slice::from_raw_parts_mut(self.ptr.add(first), self.len - first);
+        let mut kept = 0;
+        for m in 0..tail.len() {
+            if keep(tail[m]) {
+                tail[kept] = tail[m];
+                kept += 1;
+            }
+        }
+        self.len = first + kept;
+    }
 }
 
 struct SortedBins<'a> {
@@ -255,6 +275,82 @@ fn stencil_cell(my_cell: usize, offset: i32, total_cells: usize) -> Option<usize
         .filter(|&c| c < total_cells)
 }
 
+/// Whether local atom `i` keeps candidate `j` in a half list.
+///
+/// If `j` is a ghost, the rank holding it as a local atom evaluates this with the roles swapped
+/// and gets the opposite answer, wherever the two atoms lie.
+#[inline(always)]
+fn lists_pair(atoms: &Atom, i: usize, j: usize) -> bool {
+    if j < atoms.nlocal as usize {
+        return true;
+    }
+    let (tag_i, tag_j) = (atoms.tag[i], atoms.tag[j]);
+    if tag_i != tag_j {
+        // Alternating by parity spreads the pairs over both sides of a face.
+        return (tag_i < tag_j) == ((tag_i ^ tag_j) & 1 == 1);
+    }
+    // An atom's own images come in opposite pairs, unshifted axes being bitwise equal.
+    let ([xi, yi, zi], [xj, yj, zj]) = (atoms.pos[i], atoms.pos[j]);
+    (zi, yi, xi) < (zj, yj, xj)
+}
+
+/// Merges ascending stencil offsets into inclusive runs, whose cells hold contiguous sorted atoms.
+fn stencil_runs(stencil: &[i32]) -> Vec<(i32, i32)> {
+    let mut runs: Vec<(i32, i32)> = Vec::new();
+    for &offset in stencil {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == offset => *last = offset,
+            _ => runs.push((offset, offset)),
+        }
+    }
+    runs
+}
+
+/// Bins as searched by a half-list row.
+struct HalfStencil<'a> {
+    runs: &'a [(i32, i32)],
+    bin_start: &'a [u32],
+    /// Number of ghosts in all lower cells.
+    ghosts_before: &'a [u32],
+}
+
+impl HalfStencil<'_> {
+    /// Visits the candidates of the local atom at `self_pos` in `cell`: all atoms sorted after
+    /// it, but only ghosts from lower cells, where a local atom lists the pair itself.
+    #[inline(always)]
+    fn for_each_range(&self, cell: usize, self_pos: usize, mut visit: impl FnMut(Range<usize>)) {
+        let last_cell = self.bin_start.len() as i64 - 2;
+        let my_cell = cell as i64;
+        for &(first, last) in self.runs {
+            let first = (my_cell + i64::from(first)).max(0);
+            let last = (my_cell + i64::from(last)).min(last_cell);
+            if first > last {
+                continue;
+            }
+            if last >= my_cell {
+                let start = if first > my_cell {
+                    self.bin_start[first as usize] as usize
+                } else {
+                    self_pos + 1
+                };
+                visit(start..self.bin_start[last as usize + 1] as usize);
+            }
+            let lower = first as usize..(last + 1).min(my_cell).max(first) as usize;
+            if self.ghosts_before[lower.start] == self.ghosts_before[lower.end] {
+                continue;
+            }
+            for c in lower {
+                let ghosts = self.ghosts_before[c + 1] - self.ghosts_before[c];
+                if ghosts > 0 {
+                    // Counting sort puts the ghosts of a cell, which have the highest indices, last.
+                    let end = self.bin_start[c + 1];
+                    visit((end - ghosts) as usize..end as usize);
+                }
+            }
+        }
+    }
+}
+
 /// Builds the CSR neighbor list using the spatial bin grid and precomputed stencil.
 pub fn bin_neighbor_list(
     atoms: Res<Atom>,
@@ -368,13 +464,25 @@ pub fn bin_neighbor_list(
     let skin_fraction = neighbor.skin_fraction;
     let uniform_cutoff_sq = neighbor.cached_uniform_cutoff_sq;
     let newton = neighbor.newton;
-    let stencil_forward = std::mem::take(&mut neighbor.bin_stencil_forward);
     let stencil_full = std::mem::take(&mut neighbor.bin_stencil);
     let stencil_nonself = std::mem::take(&mut neighbor.bin_stencil_nonself);
-    let stencil = if newton {
-        &stencil_forward
-    } else {
-        &stencil_nonself
+    let mut ghosts_before = std::mem::take(&mut neighbor.bin_ghosts_before);
+    let mut runs = Vec::new();
+    if newton {
+        ghosts_before.clear();
+        ghosts_before.resize(total_cells + 1, 0u32);
+        for &c in &atom_cell[nlocal..] {
+            ghosts_before[c as usize + 1] += 1;
+        }
+        for c in 0..total_cells {
+            ghosts_before[c + 1] += ghosts_before[c];
+        }
+        runs = stencil_runs(&stencil_full);
+    }
+    let half_stencil = HalfStencil {
+        runs: &runs,
+        bin_start: &bin_start,
+        ghosts_before: &ghosts_before,
     };
 
     let prev_count = neighbor.neighbor_indices.len();
@@ -391,17 +499,16 @@ pub fn bin_neighbor_list(
     let mut candidate_capacity = 0usize;
     for i in 0..nlocal {
         let my_cell = atom_cell[i] as usize;
-        if has_self {
-            let cell_start = bin_start[my_cell] as usize;
-            let end = bin_start[my_cell + 1] as usize;
-            if newton {
-                let self_start = atom_sorted_idx[i] as usize + 1;
-                candidate_capacity += end.saturating_sub(self_start);
-            } else {
-                candidate_capacity += end - cell_start;
-            }
+        if newton {
+            half_stencil.for_each_range(my_cell, atom_sorted_idx[i] as usize, |range| {
+                candidate_capacity += range.len();
+            });
+            continue;
         }
-        for &offset in stencil {
+        if has_self {
+            candidate_capacity += (bin_start[my_cell + 1] - bin_start[my_cell]) as usize;
+        }
+        for &offset in &stencil_nonself {
             let Some(c) = stencil_cell(my_cell, offset, total_cells) else {
                 continue;
             };
@@ -427,48 +534,46 @@ pub fn bin_neighbor_list(
             let self_pos = atom_sorted_idx[i] as usize;
             let pi = sorted_pos[self_pos];
 
+            if newton {
+                let row_start = writer.len;
+                half_stencil.for_each_range(my_cell, self_pos, |range| {
+                    // SAFETY: `range` lies within `0..total == bins.pos.len()`, `writer` capacity
+                    // covers all candidates, and `use_simd` was runtime-checked.
+                    unsafe {
+                        append_uniform_range(range, pi, &bins, cutoff_sq, use_simd, &mut writer);
+                    }
+                });
+                // SAFETY: `row_start` is an earlier length of `writer`, whose buffer is still `indices`.
+                unsafe { writer.retain_from(row_start, |j| lists_pair(&atoms, i, j as usize)) };
+                continue;
+            }
+
             if has_self {
                 let cell_start = bin_start[my_cell] as usize;
                 let end = bin_start[my_cell + 1] as usize;
-                if newton {
-                    // Counting sort preserves ascending local index order; ghosts have index >= nlocal > i.
-                    // SAFETY: `end <= total == bins.pos.len()`, `writer` capacity covers all candidates,
-                    // and `use_simd` was checked via runtime feature detection.
-                    unsafe {
-                        append_uniform_range(
-                            (self_pos + 1)..end,
-                            pi,
-                            &bins,
-                            cutoff_sq,
-                            use_simd,
-                            &mut writer,
-                        );
-                    }
-                } else {
-                    // SAFETY: `cell_start <= self_pos < end <= total == bins.pos.len()`, `writer`
-                    // capacity covers all candidates, and `use_simd` was runtime-checked.
-                    unsafe {
-                        append_uniform_range(
-                            cell_start..self_pos,
-                            pi,
-                            &bins,
-                            cutoff_sq,
-                            use_simd,
-                            &mut writer,
-                        );
-                        append_uniform_range(
-                            (self_pos + 1)..end,
-                            pi,
-                            &bins,
-                            cutoff_sq,
-                            use_simd,
-                            &mut writer,
-                        );
-                    }
+                // SAFETY: `cell_start <= self_pos < end <= total == bins.pos.len()`, `writer`
+                // capacity covers all candidates, and `use_simd` was runtime-checked.
+                unsafe {
+                    append_uniform_range(
+                        cell_start..self_pos,
+                        pi,
+                        &bins,
+                        cutoff_sq,
+                        use_simd,
+                        &mut writer,
+                    );
+                    append_uniform_range(
+                        (self_pos + 1)..end,
+                        pi,
+                        &bins,
+                        cutoff_sq,
+                        use_simd,
+                        &mut writer,
+                    );
                 }
             }
 
-            for &offset in stencil {
+            for &offset in &stencil_nonself {
                 let Some(c) = stencil_cell(my_cell, offset, total_cells) else {
                     continue;
                 };
@@ -498,50 +603,57 @@ pub fn bin_neighbor_list(
                 si: real_to_f64(atoms.cutoff_radius[i]),
                 skin_fraction_sq,
             };
+            let radii = &atoms.cutoff_radius;
+
+            if newton {
+                let row_start = writer.len;
+                half_stencil.for_each_range(my_cell, self_pos, |range| {
+                    // SAFETY: `range` lies within `0..total == bins.pos.len()`, every
+                    // `bins.atoms[m] < total <= radii.len()`, `writer` capacity covers all
+                    // candidates, and `use_simd` was runtime-checked.
+                    unsafe {
+                        append_polydisperse_range(
+                            range,
+                            query,
+                            &bins,
+                            radii,
+                            use_simd,
+                            &mut writer,
+                        );
+                    }
+                });
+                // SAFETY: `row_start` is an earlier length of `writer`, whose buffer is still `indices`.
+                unsafe { writer.retain_from(row_start, |j| lists_pair(&atoms, i, j as usize)) };
+                continue;
+            }
 
             if has_self {
                 let cell_start = bin_start[my_cell] as usize;
                 let end = bin_start[my_cell + 1] as usize;
-                if newton {
-                    // SAFETY: `end <= total == bins.pos.len()`, every `bins.atoms[m] < total <=
-                    // atoms.cutoff_radius.len()`, `writer` capacity covers all candidates, and
-                    // `use_simd` was runtime-checked.
-                    unsafe {
-                        append_polydisperse_range(
-                            (self_pos + 1)..end,
-                            query,
-                            &bins,
-                            &atoms.cutoff_radius,
-                            use_simd,
-                            &mut writer,
-                        );
-                    }
-                } else {
-                    // SAFETY: `cell_start <= self_pos < end <= total == bins.pos.len()`, every
-                    // `bins.atoms[m] < total <= atoms.cutoff_radius.len()`, `writer` capacity
-                    // covers all candidates, and `use_simd` was runtime-checked.
-                    unsafe {
-                        append_polydisperse_range(
-                            cell_start..self_pos,
-                            query,
-                            &bins,
-                            &atoms.cutoff_radius,
-                            use_simd,
-                            &mut writer,
-                        );
-                        append_polydisperse_range(
-                            (self_pos + 1)..end,
-                            query,
-                            &bins,
-                            &atoms.cutoff_radius,
-                            use_simd,
-                            &mut writer,
-                        );
-                    }
+                // SAFETY: `cell_start <= self_pos < end <= total == bins.pos.len()`, every
+                // `bins.atoms[m] < total <= radii.len()`, `writer` capacity covers all
+                // candidates, and `use_simd` was runtime-checked.
+                unsafe {
+                    append_polydisperse_range(
+                        cell_start..self_pos,
+                        query,
+                        &bins,
+                        radii,
+                        use_simd,
+                        &mut writer,
+                    );
+                    append_polydisperse_range(
+                        (self_pos + 1)..end,
+                        query,
+                        &bins,
+                        radii,
+                        use_simd,
+                        &mut writer,
+                    );
                 }
             }
 
-            for &offset in stencil {
+            for &offset in &stencil_nonself {
                 let Some(c) = stencil_cell(my_cell, offset, total_cells) else {
                     continue;
                 };
@@ -571,12 +683,12 @@ pub fn bin_neighbor_list(
 
     neighbor.neighbor_offsets = offsets;
     neighbor.neighbor_indices = indices;
-    neighbor.bin_stencil_forward = stencil_forward;
     neighbor.bin_stencil = stencil_full;
     neighbor.bin_stencil_nonself = stencil_nonself;
     neighbor.bin_atom_cell = atom_cell;
     neighbor.bin_count_arr = bin_count_arr;
     neighbor.bin_start = bin_start;
+    neighbor.bin_ghosts_before = ghosts_before;
     neighbor.bin_sorted_atoms = sorted_atoms;
     neighbor.bin_atom_sorted_idx = atom_sorted_idx;
     neighbor.bin_sorted_pos = sorted_pos;

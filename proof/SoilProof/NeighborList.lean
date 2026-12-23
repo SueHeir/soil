@@ -1026,7 +1026,14 @@ theorem bin_stencil_same_or_forward (g : BinGrid R)
 
 end BinStencil
 
-/-! ## Section 4: Half-List Exact-Once Coverage (`pair_list.rs`, `newton = true`) -/
+/-! ## Section 4: Half-List Exact-Once Coverage (`pair_list.rs`, `newton = true`)
+
+  The model is the scan of a local atom over all atoms sorted after it. `bin_neighbor_list` also
+  scans the ghosts of lower cells, then keeps a ghost only if `lists_pair` holds, which depends on
+  the two tags (or, for an atom's own image, on the two positions). Neither step touches local
+  atoms, so the local-local theorems describe the Rust list. The local-ghost theorems describe the
+  scan alone. Not proved here: that `lists_pair` answers oppositely on the two ranks of a pair, and
+  that both ranks hold it. `neighbor/ownership_tests.rs` and `rank_differential` test those. -/
 
 section HalfList
 
@@ -1190,7 +1197,8 @@ def filterSortedRange (d : BinSortData) (withinCutoff : Nat → Nat → Bool)
     (i start stop : Nat) : List Nat :=
   ((natRange start stop).map d.sortedAtoms).filter (withinCutoff i)
 
-/-- Half-list neighbor row for local atom `i` under `newton = true` (`pair_list.rs` L463-524):
+/-- Forward scan of local atom `i` under `newton = true` (`HalfStencil::for_each_range`), before
+    ghosts are filtered:
     self-cell `m ∈ [atomSortedIdx i + 1, binStart (atomCell i + 1))`
     followed by each forward stencil cell `c = atomCell i + offset` (`offset ∈ stencilForward`). -/
 def halfListRow (d : BinSortData) (stencilForward : List Nat)
@@ -1533,8 +1541,8 @@ theorem halfListPairs_local_local_exact_once (d : BinSortData) (stencilForward :
     · simp [h1, h2] at hle
     · simp [h1, h2]
 
-/-- **Theorem 3c (Half-List Local-Ghost Non-Duplication & Coverage).**
-    For every local-ghost pair `(i < nlocal, nlocal ≤ j < total)` with `cell(j) ≥ cell(i)`:
+/-- **Theorem 3c (Forward-Scan Local-Ghost Non-Duplication & Coverage).**
+    Within one rank's forward scan, for every local-ghost pair `(i < nlocal, nlocal ≤ j < total)` with `cell(j) ≥ cell(i)`:
     1. The reverse pair `(j, i)` is NEVER emitted (`count (j, i) = 0`),
     2. The pair `(i, j)` is NEVER duplicated (`count (i, j) ≤ 1`), and
     3. If `withinCutoff i j = true` (with forward stencil coverage), `(i, j)` is emitted
@@ -1984,7 +1992,7 @@ theorem flatPairs_halfListRows (d : BinSortData) (stencilForward : List Nat)
     1. Yields the exact `halfListPairs` sequence,
     2. Has all indices in bounds (`i < nlocal`, `j < total`),
     3. Emits every unordered local-local pair `{i, j}` at most once, and exact-once if within cutoff,
-    4. Never duplicates any local-ghost pair `(i < nlocal, j ≥ nlocal)`. -/
+    4. Never duplicates any local-ghost pair `(i < nlocal, j ≥ nlocal)` within this rank. -/
 theorem halfList_csr_end_to_end (d : BinSortData) (stencilForward : List Nat)
     (withinCutoff : Nat → Nat → Bool)
     (hpos : ∀ offset ∈ stencilForward, 0 < offset)

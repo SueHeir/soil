@@ -773,7 +773,11 @@ def sameUnorderedPair (slotGid : Slot → AtomId) (p q : Slot × Slot) : Prop :=
 
 /-- Complete, duplicate-free distributed half-neighbor partition:
     every interacting unordered pair `{a, b}` (`a ≠ b`) is evaluated exactly once
-    on some rank, with both endpoints valid slots in `allSlots`. -/
+    on some rank, with both endpoints valid slots in `allSlots`.
+
+    This is a hypothesis, not a property proved of `bin_neighbor_list`. The code meets it by letting
+    one rank list each local-ghost pair (`lists_pair` in `pair_list.rs`); `noSelf` and `unique`
+    exclude an atom's own images and pairs seen through several images. -/
 structure HalfListPartition (allSlots : List Slot) (atoms : List AtomId)
     (slotGid : Slot → AtomId) (interacting : AtomId → AtomId → Prop)
     (pairs : List (Slot × Slot)) : Prop where

@@ -257,7 +257,7 @@ pub fn print_thermo(
                     let temp = if ndof > 0.0 { 2.0 * ke / ndof } else { 0.0 };
                     format!("{:<width$.6}", temp, width = col.width)
                 }
-                "neighbors" => {
+                "neighbors" if neighbor.has_pair_list() => {
                     format!("{:<width$}", global_neighbors as usize, width = col.width)
                 }
                 "walltime" => {

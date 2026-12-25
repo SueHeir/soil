@@ -1,5 +1,7 @@
 //! Neighbor plugin registration and setup systems.
 
+use std::any::TypeId;
+
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 
@@ -87,6 +89,43 @@ distance_kernel = "scalar""#,
         app.add_update_system(
             bin_neighbor_list.run_if(in_state(CommState::FullRebuild)),
             ParticleSimScheduleSet::Neighbor,
+        );
+    }
+}
+
+/// Leaves the pair list out of every rebuild, for apps that search only the bins.
+///
+/// Rebuilds still wrap, migrate, sort, exchange ghosts and fill the bins exactly as before. The
+/// list is built after all if any plugin of the app declares `"neighbor_list"` in
+/// [`Plugin::requires`]; reading it otherwise panics. The choice is made by [`App::start`] and
+/// [`App::try_prepare`]. An app set up with [`App::prepare`] keeps the list.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SkipPairListPlugin;
+
+impl Plugin for SkipPairListPlugin {
+    fn is_unique(&self) -> bool {
+        false
+    }
+
+    fn build(&self, app: &mut App) {
+        app.add_fallible_setup_system(
+            "choose whether to build the neighbor pair list",
+            |app: &mut App| {
+                let list = CapabilityId::new("neighbor_list");
+                let required = app
+                    .plugin_contracts()
+                    .plugins
+                    .iter()
+                    .any(|plugin| plugin.requires.contains(&list));
+                app.resource_cell(TypeId::of::<Neighbor>())
+                    .ok_or_else(|| AppError::message("SkipPairListPlugin needs NeighborPlugin"))?
+                    .borrow_mut()
+                    .downcast_mut::<Neighbor>()
+                    .expect("resource cells hold the type they are keyed by")
+                    .skip_pair_list = !required;
+                Ok(())
+            },
+            ScheduleSetupSet::PostSetup,
         );
     }
 }

@@ -6,7 +6,7 @@ use super::NeighborDistanceKernel;
 pub struct Neighbor {
     /// Multiplier on pairwise cutoff: `(r_i + r_j) * skin_fraction`.
     pub skin_fraction: f64,
-    /// CSR row offsets (`len == nlocal + 1`); `neighbor_offsets[i]..neighbor_offsets[i+1]` is atom `i`'s slice.
+    /// CSR row offsets (`len == nlocal + 1`, or empty without a pair list); `neighbor_offsets[i]..neighbor_offsets[i+1]` is atom `i`'s slice.
     pub neighbor_offsets: Vec<u32>,
     /// CSR column indices (local or ghost atom indices).
     pub neighbor_indices: Vec<u32>,
@@ -92,6 +92,8 @@ pub struct Neighbor {
     pub(super) has_built: bool,
     /// Number of ghosts binned below each cell, with the total last.
     pub(super) bin_ghosts_before: Vec<u32>,
+    /// Whether rebuilds fill the bins but not the pair list.
+    pub(super) skip_pair_list: bool,
 }
 
 impl Default for Neighbor {
@@ -148,7 +150,24 @@ impl Neighbor {
             distance_kernel: NeighborDistanceKernel::Scalar,
             has_built: false,
             bin_ghosts_before: Vec::new(),
+            skip_pair_list: false,
         }
+    }
+
+    /// Whether rebuilds fill the pair list, which [`SkipPairListPlugin`](super::SkipPairListPlugin) turns off.
+    pub fn has_pair_list(&self) -> bool {
+        !self.skip_pair_list
+    }
+
+    /// Panics if the pair list a caller is about to read is not being built.
+    #[inline]
+    #[track_caller]
+    pub(super) fn assert_pair_list(&self) {
+        assert!(
+            self.has_pair_list(),
+            "the neighbor pair list was read, but SkipPairListPlugin turned it off; declare \
+             \"neighbor_list\" in Plugin::requires of the plugin that reads it"
+        );
     }
 
     /// Whether the current step must rebuild because of `sort_every`.
@@ -158,7 +177,12 @@ impl Neighbor {
 }
 
 /// Returns an `nlocal`-length mask where `true` marks local atoms with at least one ghost neighbor (`j >= nlocal`).
+///
+/// # Panics
+///
+/// Panics if [`SkipPairListPlugin`](super::SkipPairListPlugin) turned the pair list off.
 pub fn classify_boundary_atoms(neighbor: &Neighbor, nlocal: usize) -> Vec<bool> {
+    neighbor.assert_pair_list();
     let off = &neighbor.neighbor_offsets;
     let idx = &neighbor.neighbor_indices;
     (0..nlocal)

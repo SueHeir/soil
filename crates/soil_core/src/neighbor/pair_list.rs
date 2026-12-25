@@ -351,7 +351,7 @@ impl HalfStencil<'_> {
     }
 }
 
-/// Builds the CSR neighbor list using the spatial bin grid and precomputed stencil.
+/// Bins all atoms and builds the CSR neighbor list from the bins, unless the list is turned off.
 pub fn bin_neighbor_list(
     atoms: Res<Atom>,
     mut neighbor: ResMut<Neighbor>,
@@ -374,7 +374,9 @@ pub fn bin_neighbor_list(
         .saturating_mul(nz.max(0) as usize);
     if nx <= 0 || ny <= 0 || nz <= 0 || total_cells == 0 || total_cells < grid_cells {
         neighbor.neighbor_offsets.clear();
-        neighbor.neighbor_offsets.resize(nlocal + 1, 0);
+        if neighbor.has_pair_list() {
+            neighbor.neighbor_offsets.resize(nlocal + 1, 0);
+        }
         neighbor.neighbor_indices.clear();
         neighbor.local_cells_valid = false;
         return;
@@ -458,6 +460,18 @@ pub fn bin_neighbor_list(
     for (pos_out, &atom_idx) in sorted_pos.iter_mut().zip(&sorted_atoms) {
         let p = atoms.pos[atom_idx as usize];
         *pos_out = real_vec3(p);
+    }
+
+    if !neighbor.has_pair_list() {
+        neighbor.neighbor_offsets.clear();
+        neighbor.neighbor_indices.clear();
+        neighbor.bin_atom_cell = atom_cell;
+        neighbor.bin_count_arr = bin_count_arr;
+        neighbor.bin_start = bin_start;
+        neighbor.bin_sorted_atoms = sorted_atoms;
+        neighbor.bin_atom_sorted_idx = atom_sorted_idx;
+        neighbor.bin_sorted_pos = sorted_pos;
+        return;
     }
 
     let has_self = neighbor.bin_stencil_self;

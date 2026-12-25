@@ -13,7 +13,7 @@ Output systems for [SOIL](https://github.com/SueHeir/soil) simulations: periodic
 | Restart | `[restart]`  | Checkpoint files (`bincode` or `json`) for resuming simulations           |
 | VTP     | `[vtp]`      | ParaView-compatible `.vtp` visualization files                            |
 
-Built-in thermo columns: `step`, `atoms`, `ke`, `temp`, `neighbors`, `walltime`, `stepps`. Any column may use `"compute/group"` syntax (e.g. `"ke/mobile"`) to filter by a named atom group, and any value pushed via `Thermo::set` is also available as a column. When `VirialStress` is present, `virial_xx`…`virial_yz` columns are published automatically.
+Built-in thermo columns: `step`, `atoms`, `ke`, `temp`, `neighbors`, `walltime`, `stepps`. Any column may use `"compute/group"` syntax (e.g. `"ke/mobile"`) to filter by a named atom group, `neighbors` shows `N/A` when `SkipPairListPlugin` turns the pair list off, and any value pushed via `Thermo::set` is also available as a column. When `VirialStress` is present, `virial_xx`…`virial_yz` columns are published automatically.
 
 ## Key types
 

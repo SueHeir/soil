@@ -39,8 +39,10 @@ impl Neighbor {
     ///
     /// Panics if `nlocal > 0` and `neighbor_offsets.len() <= nlocal`, or if any
     /// CSR row range `neighbor_offsets[i]..neighbor_offsets[i + 1]` is inverted
-    /// or out of bounds for `neighbor_indices`.
+    /// or out of bounds for `neighbor_indices`. Also panics if
+    /// [`SkipPairListPlugin`](super::SkipPairListPlugin) turned the pair list off.
     pub fn pairs(&self, nlocal: usize) -> PairIter<'_> {
+        self.assert_pair_list();
         if nlocal == 0 {
             return PairIter {
                 offsets: &[],

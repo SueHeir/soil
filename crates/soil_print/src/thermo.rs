@@ -176,7 +176,22 @@ pub fn setup_thermo(
     }
 }
 
+/// Report for `count` atoms removed up to `step`.
+fn removal_message(count: u64, step: usize) -> String {
+    let (atoms, were) = if count == 1 {
+        ("atom", "was")
+    } else {
+        ("atoms", "were")
+    };
+    format!(
+        "soil: {count} {atoms} left the box through a fixed face up to step {step} and {were} \
+         removed; later ones are not reported"
+    )
+}
+
 /// Reduce simulation metrics across ranks and print a thermo row on rank 0.
+///
+/// The first row after an atom was removed at a fixed face is preceded by one message.
 #[allow(clippy::too_many_arguments)]
 pub fn print_thermo(
     mut atoms: ResMut<Atom>,
@@ -185,6 +200,7 @@ pub fn print_thermo(
     neighbor: Res<Neighbor>,
     groups: Option<Res<GroupRegistry>>,
     mut thermo: ResMut<Thermo>,
+    mut removal_reported: Local<bool>,
 ) {
     let step = run_state.total_cycle;
     if thermo.interval == 0 || !step.is_multiple_of(thermo.interval) {
@@ -198,6 +214,15 @@ pub fn print_thermo(
     atoms.set_global_natoms(global_atoms_all as u64);
     let local_neighbors = neighbor.neighbor_indices.len() as f64;
     let global_neighbors = comm.all_reduce_sum_f64(local_neighbors);
+
+    if !*removal_reported {
+        let removed = comm.all_reduce_sum_f64(atoms.removed_at_fixed_faces() as f64) as u64;
+        // The total is the same on every rank, so all of them stop reducing it together.
+        *removal_reported = removed > 0;
+        if removed > 0 && comm.rank() == 0 {
+            eprintln!("{}", removal_message(removed, step));
+        }
+    }
 
     let mut group_ke: HashMap<String, f64> = HashMap::new();
     let mut group_count: HashMap<String, f64> = HashMap::new();

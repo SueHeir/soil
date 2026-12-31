@@ -722,7 +722,7 @@ fn wrap_or_remove(
             }
         }
     } else {
-        let mut removed = 0usize;
+        let mut removed = 0u64;
         'outer: for i in (0..atoms.nlocal as usize).rev() {
             for d in 0..3 {
                 let coord = to_f64(atoms.pos[i][d]);
@@ -742,6 +742,7 @@ fn wrap_or_remove(
             }
         }
         if removed > 0 {
+            atoms.removed += removed;
             comm_state.0 = CommState::FullRebuild;
         }
     }
@@ -756,7 +757,7 @@ fn pbc_triclinic(
 ) -> Option<usize> {
     let periodic = domain.periodic_flags();
     let bvel = domain.boundary_vel;
-    let mut removed = 0usize;
+    let mut removed = 0u64;
 
     'outer: for i in (0..atoms.nlocal as usize).rev() {
         let pr = atoms.pos[i];
@@ -792,6 +793,7 @@ fn pbc_triclinic(
     }
 
     if removed > 0 {
+        atoms.removed += removed;
         comm_state.0 = CommState::FullRebuild;
     }
     None
@@ -1437,6 +1439,33 @@ mod tests {
             atoms.vel[0][0]
         );
         assert_eq!(atoms.image[0][1], 1);
+    }
+
+    #[test]
+    fn atoms_removed_at_a_fixed_face_are_counted_in_both_box_shapes() {
+        for triclinic in [false, true] {
+            let mut domain = tilted_domain();
+            domain.triclinic = triclinic;
+            domain.boundary_type[2] = BoundaryType::Fixed;
+            let mut atoms = Atom::new();
+            for (tag, z) in [-0.1, 0.5, 1.0e3].into_iter().enumerate() {
+                atoms.push_test_atom(tag as u32, [1.0, 1.0, z], 0.1, 1.0);
+            }
+            atoms.nlocal = 3;
+            let mut app = App::new();
+            app.add_resource(atoms)
+                .add_resource(domain)
+                .add_resource(AtomDataRegistry::new())
+                .add_resource(CommResource(Box::new(SingleProcessComm::new())))
+                .add_resource(CurrentState(CommState::FullRebuild))
+                .add_update_system(pbc, ParticleSimScheduleSet::PreExchange);
+            app.organize_systems();
+            for _ in 0..2 {
+                app.run();
+                let atoms = app.get_resource_ref::<Atom>().unwrap();
+                assert_eq!((atoms.nlocal, atoms.removed), (1, 2), "{triclinic}");
+            }
+        }
     }
 
     #[test]

@@ -62,6 +62,10 @@ rand.workspace = true
 serde.workspace = true
 toml.workspace = true
 
+[[test]]
+name = "removed_atoms"
+required-features = ["mpi_backend"]
+
 [[example]]
 name = "output_wiring"
 path = "examples/output_wiring/main.rs"

@@ -15,6 +15,8 @@ Output systems for [SOIL](https://github.com/SueHeir/soil) simulations: periodic
 
 Built-in thermo columns: `step`, `atoms`, `ke`, `temp`, `neighbors`, `walltime`, `stepps`. Any column may use `"compute/group"` syntax (e.g. `"ke/mobile"`) to filter by a named atom group, `neighbors` shows `N/A` when `SkipPairListPlugin` turns the pair list off, and any value pushed via `Thermo::set` is also available as a column. When `VirialStress` is present, `virial_xx`…`virial_yz` columns are published automatically.
 
+Atoms outside a fixed face are removed. The first thermo row after that is preceded by one message on stderr with their number over all ranks; there is none with `thermo = 0`.
+
 ## Key types
 
 | Type | Role |

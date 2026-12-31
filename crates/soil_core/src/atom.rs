@@ -915,6 +915,8 @@ pub struct Atom {
     pub(crate) nlocal: u32,
     /// Number of ghost atoms (halo copies); they occupy `nlocal..nlocal+nghost`.
     pub(crate) nghost: u32,
+    /// Local atoms removed at fixed faces since the run started.
+    pub(crate) removed: u64,
 
     /// Number of distinct atom types in the simulation.
     pub ntypes: usize,
@@ -983,6 +985,7 @@ macro_rules! impl_atom_new {
                 natoms: 0,
                 nlocal: 0,
                 nghost: 0,
+                removed: 0,
                 ntypes: 1,
                 dt: 1.0,
                 $( $field: AtomColumn::default(), )*
@@ -1080,6 +1083,7 @@ impl Atom {
             natoms,
             nlocal: n as u32,
             nghost: 0,
+            removed: 0,
             ntypes: 1,
             dt,
             tag: AtomColumn(rows.tag),
@@ -1099,6 +1103,11 @@ impl Atom {
     /// Total number of atoms (local + ghost) currently stored.
     pub fn len(&self) -> usize {
         self.pos.len()
+    }
+
+    /// Atoms this rank has removed since the start because they were outside a fixed face.
+    pub fn removed_at_fixed_faces(&self) -> u64 {
+        self.removed
     }
 
     /// Global particle count last supplied by the owning collective.

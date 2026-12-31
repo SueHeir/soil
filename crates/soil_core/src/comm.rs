@@ -2213,8 +2213,7 @@ pub(crate) mod tests {
             "pos[0]+offset applied to ghost"
         );
         assert_eq!(
-            to_f64(atoms.vel[2][0]),
-            0.1,
+            atoms.vel[2][0], 0.1 as Real,
             "ghost velocity copied from owner"
         );
     }

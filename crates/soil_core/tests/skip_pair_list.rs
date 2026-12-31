@@ -58,7 +58,8 @@ fn app(neighbor: &str, plugins: impl FnOnce(&mut App)) -> App {
                 ParticleStore::new(&mut atoms, &registry)
                     .push_default_local(ATOMS as u64)
                     .expect("seed atom");
-                let unit = |k: f64| (i as f64 * k).fract();
+                // Clear of the fixed upper face, onto which single precision could round.
+                let unit = |k: f64| 0.999 * (i as f64 * k).fract();
                 atoms.tag[i] = i as u32;
                 atoms.pos[i] = [0.618, 0.755, 0.570].map(|k| (BOX * unit(k)) as Real);
                 atoms.vel[i] = [0.35, 0.71, 0.13].map(|k| (0.1 * (unit(k) - 0.5)) as Real);
@@ -156,6 +157,7 @@ fn skipping_the_list_leaves_every_step_otherwise_identical() {
         let (bins, no_pairs) = trace(neighbor, bins_only);
         assert!(full == bins, "{neighbor}: rebuild state differs");
         assert!(pairs.iter().any(|p| !p.is_empty()) && no_pairs.is_empty());
+        assert!(full.iter().all(|step| step.counts.0 as usize == ATOMS));
         let rebuilds = full.iter().filter(|step| step.rebuilt).count();
         assert!(rebuilds > 1, "{neighbor}: only {rebuilds} rebuilds");
     }

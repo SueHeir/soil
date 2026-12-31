@@ -157,6 +157,13 @@ impl DeformState {
     }
 }
 
+#[derive(Default)]
+struct ShearHistory {
+    /// Apply only the difference from the last shear rate, even after stages without shear.
+    last_rate: Option<f64>,
+    tilt_at_start: Option<f64>,
+}
+
 /// Plugin registering `[deform]` box deformation and Lees–Edwards shear systems.
 pub struct DeformPlugin;
 
@@ -216,6 +223,7 @@ fn install_deform(app: &mut App) {
     };
 
     app.add_resource(state)
+        .add_resource(ShearHistory::default())
         .add_setup_system(setup_deform, ScheduleSetupSet::PostSetup)
         .add_update_system(apply_deform, ParticleSimScheduleSet::PreInitialIntegration);
 }
@@ -406,13 +414,20 @@ fn current_stage_total_steps(
 
 fn setup_deform(
     mut state: ResMut<DeformState>,
-    domain: Res<Domain>,
+    mut domain: ResMut<Domain>,
+    mut shear: ResMut<ShearHistory>,
     comm: Res<CommResource>,
     stage_overrides: Res<StageOverrides>,
 ) {
     let config: DeformConfig = stage_overrides.section("deform");
     let (axes, shear_xy_rate) = validate_deform_config(&config, &domain, comm.size())
         .expect("DeformPlugin validated every declared stage before the scheduler started");
+    if state.initialized {
+        shear.tilt_at_start = Some(domain.tilt[0]);
+        if shear_xy_rate.is_none() {
+            domain.boundary_vel[0] = 0.0;
+        }
+    }
     state.axes = axes;
     state.shear_xy_rate = shear_xy_rate;
     state.shear_initialized = false;
@@ -471,6 +486,7 @@ fn apply_deform(
     mut atoms: ResMut<Atom>,
     mut domain: ResMut<Domain>,
     mut state: ResMut<DeformState>,
+    mut shear: ResMut<ShearHistory>,
     mut neighbor: ResMut<Neighbor>,
     run_state: Option<Res<soil_core::RunState>>,
     scheduler_manager: Option<Res<SchedulerManager>>,
@@ -536,15 +552,20 @@ fn apply_deform(
         let dv = rate * ly;
 
         if !state.shear_initialized {
-            let yc = 0.5 * (domain.boundaries_low[1] + domain.boundaries_high[1]);
-            for (pos, vel) in atoms.pos.iter().zip(atoms.vel.iter_mut()).take(nlocal) {
-                vel[0] += (rate * (real_to_f64(pos[1]) - yc)) as Real;
+            if shear.last_rate != Some(rate) {
+                let delta = shear.last_rate.map_or(rate, |last| rate - last);
+                let yc = 0.5 * (domain.boundaries_low[1] + domain.boundaries_high[1]);
+                for (pos, vel) in atoms.pos.iter().zip(atoms.vel.iter_mut()).take(nlocal) {
+                    vel[0] += (delta * (real_to_f64(pos[1]) - yc)) as Real;
+                }
+                shear.last_rate = Some(rate);
             }
             state.shear_initialized = true;
         }
 
         // Box-flip wrap into [-Lx/2, Lx/2] keeps the ghost/stencil reach bounded.
-        let raw = rate * dt * step as f64 * ly;
+        let shift = rate * dt * step as f64 * ly;
+        let raw = shear.tilt_at_start.map_or(shift, |tilt| tilt + shift);
         domain.tilt[0] = raw - lx * (raw / lx).round();
         domain.boundary_vel[0] = dv;
         domain.triclinic = true;
@@ -652,6 +673,7 @@ x = { style = "erate" }
         app.add_resource(atoms);
         app.add_resource(domain);
         app.add_resource(state);
+        app.add_resource(ShearHistory::default());
         app.add_resource(make_neighbor());
         app.add_resource(run_state);
         if let Some(idx) = stage_index {
@@ -660,6 +682,67 @@ x = { style = "erate" }
         app.add_update_system(apply_deform, ParticleSimScheduleSet::PreInitialIntegration);
         app.organize_systems();
         app
+    }
+
+    fn shear_app() -> App {
+        let mut app = App::new();
+        let mut domain = make_domain([0.0; 3], [1.0; 3]);
+        domain.boundary_type = [BoundaryType::Periodic; 3];
+        app.add_resource(domain)
+            .add_resource(make_atoms_at(&[[0.5, 0.9, 0.5], [0.5, 0.25, 0.5]], 0.01))
+            .add_resource(make_neighbor())
+            .add_resource(CommResource(Box::new(soil_core::SingleProcessComm::new())));
+        app.add_resource(StageOverrides {
+            table: toml::Table::new(),
+        });
+        install_deform(&mut app);
+        app.organize_systems();
+        app
+    }
+
+    fn shear_stage(app: &mut App, rate: Option<f64>, steps: usize) -> (Vec<[Real; 3]>, f64, f64) {
+        let config = rate.map_or_else(String::new, |rate| {
+            format!(r#"deform.xy = {{ style = "erate", rate = {rate:?} }}"#)
+        });
+        app.add_resource(StageOverrides {
+            table: config.parse().unwrap(),
+        });
+        app.setup();
+        for _ in 0..steps {
+            app.run();
+        }
+        let atoms = app.get_resource_ref::<Atom>().unwrap();
+        let domain = app.get_resource_ref::<Domain>().unwrap();
+        (atoms.vel.to_vec(), domain.tilt[0], domain.boundary_vel[0])
+    }
+
+    #[test]
+    fn shear_stage_split_matches_continuous_run() {
+        let continuous = shear_stage(&mut shear_app(), Some(1.0), 100);
+        assert_eq!(continuous.0[0][0], 0.9 as Real - 0.5);
+        assert_eq!(continuous.1, 0.1);
+        let mut app = shear_app();
+        shear_stage(&mut app, Some(1.0), 50);
+        assert_eq!(shear_stage(&mut app, Some(1.0), 50), continuous);
+    }
+
+    #[test]
+    fn shear_stage_pause_stops_only_the_boundary() {
+        let mut app = shear_app();
+        let (vel, tilt, speed) = shear_stage(&mut app, Some(1.0), 50);
+        let paused = shear_stage(&mut app, None, 10);
+        let resumed = shear_stage(&mut app, Some(1.0), 50);
+        assert_eq!(paused, (vel.clone(), tilt, 0.0));
+        assert_eq!(resumed, (vel, 2.0 * tilt, speed));
+    }
+
+    #[test]
+    fn shear_stage_rate_change_adds_only_the_difference() {
+        let mut app = shear_app();
+        shear_stage(&mut app, Some(1.0), 50);
+        let (vel, tilt, speed) = shear_stage(&mut app, Some(0.5), 100);
+        assert_eq!(vel[1][0], -0.125);
+        assert_eq!((tilt, speed), (0.1, 0.5));
     }
 
     #[test]

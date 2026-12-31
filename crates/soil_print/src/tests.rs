@@ -355,7 +355,7 @@ fn restart_file_roundtrip_case(format: &str) {
         format: format.to_string(),
         read: true,
     };
-    let data = RestartData::from_atoms(&src, &src_reg, step);
+    let data = RestartData::from_atoms(&src, &src_reg, step, 1);
     write_restart_inner(&data, &base_dir, step, rank, &cfg).expect("restart write");
 
     let ext = if format == "json" { "json" } else { "bin" };
@@ -396,7 +396,7 @@ fn substrate_restart_roundtrip_json_bit_identical() {
 fn substrate_restart_in_memory_roundtrip_bit_identical() {
     let (src, src_reg) = build_source();
     let step = 128usize;
-    let data = RestartData::from_atoms(&src, &src_reg, step);
+    let data = RestartData::from_atoms(&src, &src_reg, step, 1);
 
     let bin_bytes = bincode::serialize(&data).expect("serialize bincode");
     let bin_back: RestartData = bincode::deserialize(&bin_bytes).expect("deserialize bincode");
@@ -435,7 +435,7 @@ fn production_read_restart_constructs_complete_zero_image_rows() {
         format: "bincode".to_string(),
         read: true,
     };
-    let data = RestartData::from_atoms(&src, &src_reg, step);
+    let data = RestartData::from_atoms(&src, &src_reg, step, 1);
     write_restart_inner(&data, restart_dir.to_str().unwrap(), step, 0, &config)
         .expect("restart write");
 
@@ -786,14 +786,16 @@ group_restart_tests! {
 }
 
 #[test]
-fn bincode_reader_accepts_the_layout_without_static_groups_only_when_complete() {
+fn bincode_reader_accepts_older_layouts_only_when_complete() {
     let (src, src_reg) = build_source();
-    let mut data = RestartData::from_atoms(&src, &src_reg, 5);
+    let mut data = RestartData::from_atoms(&src, &src_reg, 5, 3);
     let bytes = bincode::serialize(&data).unwrap();
-    // An empty list is one u64 length, so dropping it gives the layout of older checkpoints.
-    let older = &bytes[..bytes.len() - 8];
+    assert_eq!(read_bincode(&bytes[..]).unwrap().ranks, 3);
+    // Older layouts lack the number of ranks, and also the list, which is one u64 length if empty.
+    let older = &bytes[..bytes.len() - 16];
+    assert_eq!(read_bincode(&bytes[..bytes.len() - 8]).unwrap().ranks, 0);
     let read_back = read_bincode(older).unwrap();
-    assert!(read_back.static_groups.is_empty());
+    assert!(read_back.static_groups.is_empty() && read_back.ranks == 0);
     let (dst, dst_reg) = restore_from_restart(&read_back);
     assert_restart_fields_bit_identical(&src, &src_reg, &dst, &dst_reg);
 
@@ -807,7 +809,10 @@ fn bincode_reader_accepts_the_layout_without_static_groups_only_when_complete() 
         read_bincode(&bytes[..]).unwrap().static_groups,
         data.static_groups
     );
-    for missing in 1..bytes.len() - older.len() {
+    let without_ranks = read_bincode(&bytes[..bytes.len() - 8]).unwrap();
+    assert_eq!(without_ranks.static_groups, data.static_groups);
+    assert_eq!(without_ranks.ranks, 0);
+    for missing in (1..bytes.len() - older.len()).filter(|&missing| missing != 8) {
         assert!(
             read_bincode(&bytes[..bytes.len() - missing]).is_err(),
             "{missing} bytes missing"
@@ -816,16 +821,15 @@ fn bincode_reader_accepts_the_layout_without_static_groups_only_when_complete() 
 }
 
 #[test]
-fn json_reader_accepts_a_checkpoint_without_static_groups() {
+fn json_reader_accepts_a_checkpoint_without_the_newer_fields() {
     let (src, src_reg) = build_source();
-    let data = RestartData::from_atoms(&src, &src_reg, 5);
+    let data = RestartData::from_atoms(&src, &src_reg, 5, 3);
     let mut json = serde_json::to_value(&data).unwrap();
-    json.as_object_mut()
-        .unwrap()
-        .remove("static_groups")
-        .unwrap();
+    for field in ["static_groups", "ranks"] {
+        json.as_object_mut().unwrap().remove(field).unwrap();
+    }
     let read_back: RestartData = serde_json::from_value(json).unwrap();
-    assert!(read_back.static_groups.is_empty());
+    assert!(read_back.static_groups.is_empty() && read_back.ranks == 0);
 }
 
 #[test]

@@ -50,14 +50,22 @@ pub(crate) struct RestartData {
     pub(crate) ang_mom_z: Vec<f64>,
     #[serde(default)]
     pub(crate) quaternion: Vec<[f64; 4]>,
-    /// Last field, because bincode checkpoints written without it end here.
+    /// Older bincode checkpoints end before this field.
     #[serde(default)]
     pub(crate) static_groups: Vec<StaticGroupRecord>,
+    /// Number of ranks of the run that wrote the file; 0 in older checkpoints, which end before it.
+    #[serde(default)]
+    pub(crate) ranks: u64,
 }
 
 impl RestartData {
     #[allow(clippy::useless_conversion)]
-    pub(crate) fn from_atoms(atoms: &Atom, registry: &AtomDataRegistry, step: usize) -> Self {
+    pub(crate) fn from_atoms(
+        atoms: &Atom,
+        registry: &AtomDataRegistry,
+        step: usize,
+        ranks: i32,
+    ) -> Self {
         let nlocal = atoms.nlocal() as usize;
         RestartData {
             natoms: atoms.natoms(),
@@ -118,6 +126,7 @@ impl RestartData {
             ang_mom_z: Vec::new(),
             quaternion: Vec::new(),
             static_groups: static_group_records(atoms, registry),
+            ranks: ranks as u64,
         }
     }
 
@@ -176,7 +185,7 @@ pub(crate) fn write_restart_inner(
     Ok(())
 }
 
-/// Reads a checkpoint in either format, with or without the `static_groups` field.
+/// Reads a checkpoint in either format, with or without the fields that older ones lack.
 pub(crate) fn read_restart_file(filename: &str, ext: &str) -> Result<RestartData, String> {
     let file = File::open(filename)
         .map_err(|error| format!("failed to open restart file '{filename}': {error}"))?;
@@ -190,16 +199,15 @@ pub(crate) fn read_restart_file(filename: &str, ext: &str) -> Result<RestartData
     }
 }
 
-/// Decodes a bincode checkpoint, reading a missing `static_groups` field as empty.
+/// Decodes a bincode checkpoint, reading missing `static_groups` and `ranks` fields as zeros.
 pub(crate) fn read_bincode(reader: impl Read) -> Result<RestartData, String> {
-    const EMPTY_VEC: [u8; 8] = [0; 8];
-    let mut padding = EMPTY_VEC.as_slice();
+    // An empty list, which is its length, and a number take 8 bytes each.
+    let mut padding = [0; 16].as_slice();
     let data: RestartData =
         bincode::deserialize_from(reader.chain(&mut padding)).map_err(|error| error.to_string())?;
-    let field_is_missing = padding.is_empty() && data.static_groups.is_empty();
-    if padding.len() == EMPTY_VEC.len() || field_is_missing {
-        Ok(data)
-    } else {
-        Err("the file is truncated".to_string())
+    match padding.len() {
+        16 | 8 => Ok(data),
+        0 if data.static_groups.is_empty() => Ok(data),
+        _ => Err("the file is truncated".to_string()),
     }
 }

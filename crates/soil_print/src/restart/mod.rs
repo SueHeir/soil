@@ -1,4 +1,8 @@
-use std::fs;
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+};
 
 use grass_scheduler::prelude::*;
 use serde::Deserialize;
@@ -72,7 +76,13 @@ fn find_latest_restart_step(base_dir: &str, rank: i32, ext: &str) -> Option<usiz
         .max()
 }
 
-/// Validate that the latest restart checkpoint for this rank is readable and decodes.
+/// What to do about checkpoints of another number of ranks; they may be the only copy of a run.
+const ADVICE: &str = "restart on as many ranks; or check by date and size which run each file is \
+                      from, and move only those you do not need to another folder";
+
+/// Validate that this rank has a readable checkpoint of the newest step of any rank.
+///
+/// All ranks must call it. Without any checkpoint it succeeds, and the run starts afresh.
 pub fn preflight_restart_input(
     restart_config: &RestartConfig,
     comm: &dyn soil_core::CommBackend,
@@ -83,11 +93,105 @@ pub fn preflight_restart_input(
     }
     let base_dir = restart_base_dir(input);
     let ext = restart_ext(&restart_config.format);
-    let Some(step) = find_latest_restart_step(&base_dir, comm.rank(), ext) else {
+    let own = find_latest_restart_step(&base_dir, comm.rank(), ext);
+    let newest = -comm.all_reduce_min_f64(-own.map_or(-1.0, |step| step as f64));
+    if newest < 0.0 {
         return Ok(());
+    }
+    let step = newest as usize;
+    let file = |rank: i32| format!("{base_dir}/restart_{step}_rank{rank}.{ext}");
+    let filename = file(comm.rank());
+    let data = (own == Some(step))
+        .then(|| read_restart_file(&filename, ext))
+        .transpose();
+    // Every rank takes part, also one without a readable file.
+    let (tags, ranks) = match &data {
+        Ok(Some(data)) => (data.tag.as_slice(), data.ranks as f64),
+        _ => (&[][..], 0.0),
     };
-    let filename = format!("{base_dir}/restart_{step}_rank{}.{ext}", comm.rank());
-    read_restart_file(&filename, ext)?;
+    let most = -comm.all_reduce_min_f64(-ranks);
+    let older = matches!(&data, Ok(Some(data)) if data.ranks == 0);
+    let older = comm.all_reduce_sum_f64(f64::from(u8::from(older))) > 0.0;
+    let same_run = if older {
+        check_older_files(comm, tags, file, ext)
+    } else {
+        Ok(())
+    };
+
+    let count = |ranks: f64| match ranks {
+        0.0 => "an unknown number of ranks".to_string(),
+        1.0 => "1 rank".to_string(),
+        _ => format!("{ranks} ranks"),
+    };
+    if data?.is_none() {
+        return Err(format!(
+            "restart file '{filename}' is missing; the files of this step were written by {}: {ADVICE}",
+            count(most)
+        ));
+    }
+    if ranks > 0.0 && ranks != f64::from(comm.size()) {
+        return Err(format!(
+            "restart file '{filename}' was written by {}, not by the present {}: {ADVICE}",
+            count(ranks),
+            comm.size()
+        ));
+    }
+    same_run
+}
+
+/// Finds files of another run among checkpoints that do not record their number of ranks.
+///
+/// The share of repeated tags decides: a run can use single tags twice, and `natoms` counts only the
+/// own insertions of a rank between thermo outputs. It cannot judge runs whose tags are all 0, nor a
+/// left-over file with a single particle.
+fn check_older_files(
+    comm: &dyn soil_core::CommBackend,
+    tags: &[u32],
+    file: impl Fn(i32) -> String,
+    ext: &str,
+) -> Result<(), String> {
+    if comm.rank() != 0 {
+        let tags: Vec<f64> = tags.iter().map(|&tag| f64::from(tag)).collect();
+        comm.send_f64(0, &tags);
+        return Ok(());
+    }
+    let size = comm.size();
+    let mut files: Vec<HashSet<u32>> = vec![tags.iter().copied().collect()];
+    files.extend((1..size).map(|rank| comm.recv_f64(rank).iter().map(|&tag| tag as u32).collect()));
+    // Files that hold each tag. A run can repeat single tags, a mixture repeats whole files.
+    let mut holders: HashMap<u32, usize> = HashMap::new();
+    for &tag in files.iter().flatten() {
+        *holders.entry(tag).or_default() += 1;
+    }
+    let mostly_held = |tags: &HashSet<u32>, by: usize| {
+        let held = tags
+            .iter()
+            .filter(|tag| holders.get(tag).is_some_and(|&n| n >= by));
+        2 * held.count() > tags.len()
+    };
+    let twice = files
+        .iter()
+        .position(|tags| tags.len() > 1 && mostly_held(tags, 2));
+    if let Some(rank) = twice {
+        return Err(format!(
+            "restart file '{}' holds mostly particles that other files of this step hold too, as \
+             after runs on different numbers of ranks. Check by date and size which run each file \
+             is from, and move those of the other run to another folder",
+            file(rank as i32)
+        ));
+    }
+    let surplus = (size..)
+        .map(file)
+        .take_while(|name| Path::new(name).exists());
+    for name in surplus {
+        let tags: HashSet<u32> = read_restart_file(&name, ext)?.tag.into_iter().collect();
+        if !tags.is_empty() && !mostly_held(&tags, 1) {
+            return Err(format!(
+                "restart file '{name}' holds other particles, from a run on more ranks than the \
+                 present {size}: {ADVICE}"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -141,7 +245,7 @@ pub fn write_restart(
 
     let rank = comm.rank();
     let base_dir = restart_base_dir(&input);
-    let data = RestartData::from_atoms(&atoms, &registry, step);
+    let data = RestartData::from_atoms(&atoms, &registry, step, comm.size());
 
     if let Err(e) = write_restart_inner(&data, &base_dir, step, rank, &restart_config) {
         eprintln!("WARNING: Restart write failed at step {}: {}", step, e);
@@ -212,7 +316,7 @@ pub fn check_stage_end_save(
     }
 
     let base_dir = restart_base_dir(&input);
-    let data = RestartData::from_atoms(&atoms, &registry, step);
+    let data = RestartData::from_atoms(&atoms, &registry, step, comm.size());
 
     if let Err(e) = write_restart_inner(&data, &base_dir, step, rank, &restart_config) {
         eprintln!(

@@ -634,10 +634,11 @@ pub fn shrink_wrap(atoms: Res<Atom>, mut domain: ResMut<Domain>) {
     shrink_wrap_update_impl(&mut domain, &atoms.pos, atoms.nlocal as usize);
 }
 
-/// Position inside `[low, low + size)` and number of boxes crossed, if finite and countable.
+/// Position inside `[low, high)` and number of boxes crossed, if finite and countable.
 #[inline]
-fn wrap_periodic(pos: f64, low: f64, size: f64) -> Option<(f64, i32)> {
-    let high = low + size;
+fn wrap_periodic(pos: f64, low: f64, high: f64) -> Option<(f64, i32)> {
+    // `low + size` can round to another number than `high`, the end of the last subdomain.
+    let size = high - low;
     if size <= 0.0 || (pos >= low && pos < high) {
         return Some((pos, 0));
     }
@@ -653,6 +654,47 @@ fn wrap_periodic(pos: f64, low: f64, size: f64) -> Option<(f64, i32)> {
         shift += 1;
     }
     Some((wrapped, shift))
+}
+
+/// [`wrap_periodic`] for a stored coordinate, which rounding may not move out of the box.
+#[inline]
+fn wrap_real(pos: Real, low: f64, high: f64) -> Option<(Real, i32)> {
+    let (wrapped, shift) = wrap_periodic(to_f64(pos), low, high)?;
+    let rounded = wrapped as Real;
+    if high <= low || (to_f64(rounded) >= low && to_f64(rounded) < high) {
+        return Some((rounded, shift));
+    }
+    // The smallest coordinate that is not below `low`.
+    let mut face = low as Real;
+    if to_f64(face) < low {
+        face = face.next_up();
+    }
+    Some((face, shift + i32::from(to_f64(rounded) >= high)))
+}
+
+/// Position of `lamda`, moved by rounding steps until it maps back into every periodic axis.
+fn wrapped_position(domain: &Domain, mut lamda: [f64; 3], shift: &mut [i32; 3]) -> [Real; 3] {
+    let periodic = domain.periodic_flags();
+    let mut step = to_f64(Real::EPSILON);
+    loop {
+        let pos = domain.lamda2x(lamda).map(|x| x as Real);
+        let back = domain.x2lamda(pos.map(to_f64));
+        let mut inside = true;
+        for d in (0..3).filter(|&d| periodic[d]) {
+            if back[d] >= 1.0 {
+                lamda[d] = 0.0;
+                shift[d] += 1;
+                inside = false;
+            } else if back[d] < 0.0 {
+                lamda[d] += step;
+                inside = false;
+            }
+        }
+        if inside {
+            return pos;
+        }
+        step *= 2.0;
+    }
 }
 
 /// Stops every rank with the same message if any rank passes an atom with a bad position.
@@ -702,7 +744,6 @@ fn wrap_or_remove(
 
     let low = domain.boundaries_low;
     let high = domain.boundaries_high;
-    let size = domain.size;
     let periodic = domain.periodic_flags();
 
     if domain.triclinic {
@@ -712,12 +753,10 @@ fn wrap_or_remove(
     if periodic[0] && periodic[1] && periodic[2] {
         for i in 0..atoms.nlocal as usize {
             for d in 0..3 {
-                let Some((new_pos, delta)) =
-                    wrap_periodic(to_f64(atoms.pos[i][d]), low[d], size[d])
-                else {
+                let Some((new_pos, delta)) = wrap_real(atoms.pos[i][d], low[d], high[d]) else {
                     return Some(i);
                 };
-                atoms.pos[i][d] = new_pos as Real;
+                atoms.pos[i][d] = new_pos;
                 atoms.image[i][d] += delta;
             }
         }
@@ -727,10 +766,10 @@ fn wrap_or_remove(
             for d in 0..3 {
                 let coord = to_f64(atoms.pos[i][d]);
                 if periodic[d] {
-                    let Some((new_pos, delta)) = wrap_periodic(coord, low[d], size[d]) else {
+                    let Some((new_pos, delta)) = wrap_real(atoms.pos[i][d], low[d], high[d]) else {
                         return Some(i);
                     };
-                    atoms.pos[i][d] = new_pos as Real;
+                    atoms.pos[i][d] = new_pos;
                     atoms.image[i][d] += delta;
                 } else if coord < low[d] || coord >= high[d] {
                     crate::ParticleStore::new(atoms, registry)
@@ -778,8 +817,7 @@ fn pbc_triclinic(
                 continue 'outer;
             }
         }
-        let x = domain.lamda2x(lam);
-        atoms.pos[i] = [x[0] as Real, x[1] as Real, x[2] as Real];
+        atoms.pos[i] = wrapped_position(domain, lam, &mut delta);
         for (img, d) in atoms.image[i].iter_mut().zip(delta) {
             *img += d;
         }

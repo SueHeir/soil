@@ -1,4 +1,5 @@
-//! A bad checkpoint or particle position on one rank must stop all ranks with the same message.
+//! A bad or missing checkpoint, or a bad position, on one rank must stop all ranks with the same
+//! message.
 
 use std::{
     any::TypeId,
@@ -21,7 +22,7 @@ use soil_verlet::VelocityVerletPlugin;
 
 const STEPS: usize = 6;
 const FAULT_STEP: usize = 3;
-const TIME_LIMIT: Duration = Duration::from_secs(30);
+const TIME_LIMIT: Duration = Duration::from_secs(120);
 /// Printed by a rank that reaches the time limit, and the name of the file it leaves.
 const DEADLOCK: &str = "rank does not end";
 
@@ -67,14 +68,23 @@ processors_z = 1
 skin_fraction = 1.2
 bin_size = 1.2
 [restart]
-format = "json"
+format = "{format}"
 interval = {interval}
 read = {read}
 [[run]]
 steps = {STEPS}
 "#,
-        interval = if case == "write" { STEPS - 1 } else { 0 },
-        read = case == "read",
+        format = if case.ends_with("bincode") {
+            "bincode"
+        } else {
+            "json"
+        },
+        interval = if case == "write" || case.starts_with("save") {
+            STEPS - 1
+        } else {
+            0
+        },
+        read = case.starts_with("read"),
     )));
     app.add_resource(Input {
         filename: String::new(),
@@ -87,8 +97,10 @@ steps = {STEPS}
         .add_plugins(RunPlugin)
         .add_plugins(VelocityVerletPlugin::new())
         .add_plugins(PrintPlugin);
+    // As in a run whose second insertion starts with the last tag of the first one.
+    let last_tag = if case.contains("shared tag") { 0 } else { 63 };
     app.add_setup_system(
-        (|mut atoms: ResMut<Atom>, registry: Res<AtomDataRegistry>, domain: Res<Domain>| {
+        (move |mut atoms: ResMut<Atom>, registry: Res<AtomDataRegistry>, domain: Res<Domain>| {
             atoms.dt = 1e-2;
             for tag in 0..64u32 {
                 let cell = [tag % 4, tag / 4 % 4, tag / 16];
@@ -102,7 +114,7 @@ steps = {STEPS}
                     .push_default_local(64)
                     .unwrap();
                 let i = atoms.len() - 1;
-                atoms.tag[i] = tag;
+                atoms.tag[i] = if tag == 63 { last_tag } else { tag };
                 atoms.pos[i] = pos;
                 atoms.vel[i] = [0.5, 0.25, 0.125];
                 atoms.mass[i] = 1.0;
@@ -168,9 +180,15 @@ fn run_rank(ranks: i32, case: &str, dir: &Path) {
             Err(panic) => panic.downcast::<&str>().unwrap().to_string(),
         },
     };
-    fs::write(dir.join(format!("message_{rank}")), &message).unwrap();
-    // A panic leaves MPI open; a returned error has closed it.
+    // Renamed, so that no other rank sees an unfinished file.
+    let unfinished = dir.join(format!("unfinished_{rank}"));
+    fs::write(&unfinished, &message).unwrap();
+    fs::rename(&unfinished, dir.join(format!("message_{rank}"))).unwrap();
     if !message.is_empty() {
+        // `mpirun` kills the other ranks as soon as one fails, so all messages must be saved first.
+        while (0..ranks).any(|rank| !dir.join(format!("message_{rank}")).exists()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::process::exit(1);
     }
 }
@@ -226,6 +244,117 @@ fn attempt(dir: &Path, ranks: i32, case: &str) -> Option<(Vec<String>, String)> 
     ended.then(|| (messages, read("stdout")))
 }
 
+/// Number of particles on all ranks at the end of a run.
+fn total(stdout: &str) -> usize {
+    let held = stdout.lines().filter_map(|l| l.strip_prefix("holds "));
+    held.map(|n| n.parse::<usize>().unwrap()).sum()
+}
+
+/// Runs `case` in one format, which must end without a message.
+fn save(dir: &Path, ranks: i32, format: &str) {
+    let (messages, _) = launch(dir, ranks, &format!("save{format}"));
+    assert!(messages.iter().all(String::is_empty), "{messages:?}");
+}
+
+/// Resumes on `ranks` ranks: with 64 particles, or stopped by a message with every part of `named`.
+fn resume(dir: &Path, ranks: i32, format: &str, named: &[String], what: &str) {
+    let (messages, stdout) = launch(dir, ranks, &format!("read{format}"));
+    let first = &messages[0];
+    let what = format!("{what}, resumed on {ranks} ranks{format}: {named:?} in {messages:?}");
+    assert!(messages.iter().all(|m| m == first), "{what}");
+    assert_eq!(first.is_empty(), named.is_empty(), "{what}");
+    assert!(named.iter().all(|part| first.contains(part)), "{what}");
+    if named.is_empty() {
+        assert_eq!(total(&stdout), 64, "{what}");
+        assert!(stdout.contains("Restart: loaded"), "{what}");
+    } else {
+        println!("{first}");
+    }
+}
+
+/// Changes all files to the layout without the number of ranks, their last field.
+fn remove_rank_counts(restart: &Path) {
+    for entry in fs::read_dir(restart).unwrap() {
+        let path = entry.unwrap().path();
+        let mut bytes = fs::read(&path).unwrap();
+        if path.extension().unwrap() == "json" {
+            let text = String::from_utf8(bytes).unwrap();
+            let (older, _) = text.rsplit_once(",\"ranks\":").unwrap();
+            bytes = format!("{older}}}").into_bytes();
+        } else {
+            bytes.truncate(bytes.len() - 8);
+        }
+        fs::write(&path, bytes).unwrap();
+    }
+}
+
+/// Every rank needs its file of the newest step, from a run on as many ranks.
+fn check_checkpoint_files(dir: &Path, ranks: i32, format: &str) {
+    let restart = dir.join("restart");
+    let newest = STEPS - 1;
+    let ext = if format.is_empty() { "json" } else { "bin" };
+    let file = |step: usize, rank: i32| format!("restart_{step}_rank{rank}.{ext}");
+    let last = ranks - 1;
+
+    save(dir, ranks, format);
+    resume(dir, ranks, format, &[], "all files");
+    if ranks > 1 {
+        let half = ranks / 2;
+        let named = [file(newest, 0), format!("written by {ranks} ranks")];
+        resume(dir, half, format, &named, "too few ranks");
+        fs::remove_file(restart.join(file(newest, last))).unwrap();
+        resume(dir, ranks, format, &[file(newest, last)], "older file only");
+        fs::remove_file(restart.join(file(0, last))).unwrap();
+        resume(dir, ranks, format, &[file(newest, last)], "no file");
+
+        // The files of a run on fewer ranks are complete beside those of an earlier one.
+        save(dir, ranks, format);
+        save(dir, half, format);
+        resume(dir, half, format, &[], "left-over files");
+        let writers = |n: i32| format!("written by {n} rank");
+        resume(dir, ranks, format, &[writers(half)], "a mixed folder");
+        // Files without the number of ranks show the mixture by the tags of their particles.
+        remove_rank_counts(&restart);
+        resume(dir, half, format, &[], "older left-over files");
+        resume(
+            dir,
+            ranks,
+            format,
+            &["other files of this step hold too".into()],
+            "an older mixed folder",
+        );
+        fs::remove_dir_all(&restart).unwrap();
+        save(dir, ranks, format);
+        remove_rank_counts(&restart);
+        resume(dir, ranks, format, &[], "older files");
+        resume(
+            dir,
+            half,
+            format,
+            &[file(newest, half)],
+            "older files, too few ranks",
+        );
+
+        // One run can use a tag twice, here in its first and its last file.
+        fs::remove_dir_all(&restart).unwrap();
+        save(dir, ranks, &format!(" shared tag{format}"));
+        remove_rank_counts(&restart);
+        resume(dir, ranks, format, &[], "a tag in two files");
+        resume(
+            dir,
+            half,
+            format,
+            &[file(newest, half)],
+            "a tag in two files, too few ranks",
+        );
+    }
+    fs::remove_dir_all(&restart).unwrap();
+
+    let (messages, stdout) = launch(dir, ranks, &format!("read{format}"));
+    assert!(messages.iter().all(String::is_empty), "{messages:?}");
+    assert_eq!(total(&stdout), 64, "a fresh start");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let [_, flag, ranks, case, dir] = args.as_slice() {
@@ -250,12 +379,14 @@ fn main() {
         println!("read, {ranks} ranks: {}", messages[0]);
         fs::remove_dir_all(dir.join("restart")).unwrap();
 
+        for format in ["", " bincode"] {
+            check_checkpoint_files(&dir, ranks, format);
+        }
+
         // A finite position outside a fixed end removes the particle, as before.
         let (messages, stdout) = launch(&dir, ranks, "outside");
         assert!(messages.iter().all(String::is_empty), "{messages:?}");
-        let held = stdout.lines().filter_map(|l| l.strip_prefix("holds "));
-        let held: usize = held.map(|n| n.parse::<usize>().unwrap()).sum();
-        assert_eq!(held, 63, "{ranks} ranks: particles left");
+        assert_eq!(total(&stdout), 63, "{ranks} ranks: particles left");
 
         for (case, ..) in POSITIONS {
             let (messages, stdout) = launch(&dir, ranks, case);

@@ -60,7 +60,7 @@ use soil_print::PrintPlugin;
 app.add_plugins(PrintPlugin);
 ```
 
-Restart files automatically save and restore all `AtomData` extensions registered with the `AtomDataRegistry`. A restart must register the same extensions in the same order; a different number of them is refused. If one rank cannot read its file, all ranks stop with the message of that rank, which names the file.
+Restart files automatically save and restore all `AtomData` extensions registered with the `AtomDataRegistry`. A restart must register the same extensions in the same order; a different number of them is refused. Restart on the same number of ranks: each rank reads its own file of the newest step, and every file records how many ranks wrote it. If a file is missing, cannot be read or is from another number of ranks, all ranks stop with a message that names it. The run starts afresh only if no rank has a file. Older files without the record are still read; there the tags of the particles show a mixture of runs, except if all tags are 0 or a left-over file holds a single particle.
 
 Steps count from 0. A file is named after the last step done, and the resumed run continues with the next number, so its output files and intervals match those of an uninterrupted run.
 

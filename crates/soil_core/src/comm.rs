@@ -1634,6 +1634,24 @@ fn classify(coord: f64, sub_lo: f64, sub_hi: f64, box_size: f64, periodic: bool)
     }
 }
 
+/// [`classify`] for a coordinate outside a subdomain wider than half its periodic box: the nearer
+/// face, measured from the face just crossed.
+#[cfg(feature = "mpi_backend")]
+fn nearer_face(coord: f64, sub_lo: f64, sub_hi: f64, box_size: f64) -> i32 {
+    let below = coord < sub_lo;
+    let distance = if below {
+        sub_lo - coord
+    } else {
+        coord - sub_hi
+    };
+    let other_way = box_size - (sub_hi - sub_lo) - distance;
+    if below == (distance <= other_way) {
+        -1
+    } else {
+        1
+    }
+}
+
 #[cfg(feature = "mpi_backend")]
 /// Migrate local atoms that crossed a sub-domain boundary to their new owning rank.
 ///
@@ -1674,6 +1692,8 @@ pub fn exchange(
         } else {
             (domain.sub_domain_low[dim], domain.sub_domain_high[dim])
         };
+        // With two ranks both faces lead to the same rank.
+        let wide = periodic && decomp[dim] > 2 && 2.0 * (sub_hi - sub_lo) > box_size;
 
         for i in (0..atoms.nlocal as usize).rev() {
             let pr = atoms.pos[i];
@@ -1683,7 +1703,10 @@ pub fn exchange(
             } else {
                 pf[dim]
             };
-            let direction = classify(coord, sub_lo, sub_hi, box_size, periodic);
+            let mut direction = classify(coord, sub_lo, sub_hi, box_size, periodic);
+            if wide && direction != 0 {
+                direction = nearer_face(coord, sub_lo, sub_hi, box_size);
+            }
             if direction < 0 {
                 lo_count += 1;
                 ParticleStore::new(&mut atoms, &registry)

@@ -39,6 +39,7 @@ substrate while leaving the scientific model to the library built above it.
   and virial/kinetic-energy infrastructure.
 - **Optional common plugins** for velocity-Verlet integration, box deformation,
   method-neutral constraints, thermo output, visualization, dumps, and restart.
+  Resume a run with the same number of MPI ranks that wrote its checkpoint.
 - **Precision modes** for double, mixed, and single-precision builds.
 
 SOIL owns no material model or interaction law. Contact mechanics, molecular

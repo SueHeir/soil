@@ -1596,6 +1596,44 @@ fn exchange_same_neighbor(
     );
 }
 
+/// Return -1 for a lower neighbor, 1 for an upper neighbor, or 0 for local ownership.
+#[cfg(any(feature = "mpi_backend", test))]
+fn classify(coord: f64, sub_lo: f64, sub_hi: f64, box_size: f64, periodic: bool) -> i32 {
+    // Sent on, a NaN would vanish at a fixed end or circle on a periodic axis.
+    if coord.is_nan() {
+        return 0;
+    }
+    // On two ranks the opposite face can round past half a box at an owned border.
+    if sub_lo <= coord && coord < sub_hi {
+        return 0;
+    }
+
+    let half = 0.5 * box_size;
+    let min_image = |delta: f64| {
+        if periodic && delta > half {
+            delta - box_size
+        } else if periodic && delta < -half {
+            delta + box_size
+        } else {
+            delta
+        }
+    };
+    let disp_lo = min_image(coord - sub_lo);
+    let disp_hi = min_image(coord - sub_hi);
+    if disp_lo < 0.0 {
+        return -1;
+    }
+    if disp_hi >= 0.0 {
+        return 1;
+    }
+    // A wrapped crossing can round to zero displacement at the lower face.
+    if disp_lo.abs() <= disp_hi.abs() {
+        -1
+    } else {
+        1
+    }
+}
+
 #[cfg(feature = "mpi_backend")]
 /// Migrate local atoms that crossed a sub-domain boundary to their new owning rank.
 ///
@@ -1628,28 +1666,13 @@ pub fn exchange(
         let mut lo_count = 0usize;
         let mut hi_count = 0usize;
 
-        // Classify by periodic minimum-image displacement so PBC-wrapped edge migrants route lo/hi correctly.
         let periodic = domain.periodic_flags()[dim];
         let triclinic = domain.triclinic;
         let box_size = if triclinic { 1.0 } else { domain.size[dim] };
-        let half = 0.5 * box_size;
         let (sub_lo, sub_hi) = if triclinic {
             (domain.sub_lamda_low[dim], domain.sub_lamda_high[dim])
         } else {
             (domain.sub_domain_low[dim], domain.sub_domain_high[dim])
-        };
-        let min_image = |delta: f64| -> f64 {
-            if periodic {
-                if delta > half {
-                    delta - box_size
-                } else if delta < -half {
-                    delta + box_size
-                } else {
-                    delta
-                }
-            } else {
-                delta
-            }
         };
 
         for i in (0..atoms.nlocal as usize).rev() {
@@ -1660,9 +1683,8 @@ pub fn exchange(
             } else {
                 pf[dim]
             };
-            let disp_lo = min_image(coord - sub_lo);
-            let disp_hi = min_image(coord - sub_hi);
-            if disp_lo < 0.0 {
+            let direction = classify(coord, sub_lo, sub_hi, box_size, periodic);
+            if direction < 0 {
                 lo_count += 1;
                 ParticleStore::new(&mut atoms, &registry)
                     .pack_migrant(i, &mut atoms_buff[0])
@@ -1670,7 +1692,7 @@ pub fn exchange(
                 ParticleStore::new(&mut atoms, &registry)
                     .swap_remove(i)
                     .expect("exchange found an invalid local particle index");
-            } else if disp_hi >= 0.0 {
+            } else if direction > 0 {
                 hi_count += 1;
                 ParticleStore::new(&mut atoms, &registry)
                     .pack_migrant(i, &mut atoms_buff[1])
@@ -1764,6 +1786,12 @@ pub fn exchange(
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(all(test, feature = "precision-double", feature = "mpi_backend"))]
+use crate as core_api;
+#[cfg(all(test, feature = "precision-double", feature = "mpi_backend"))]
+#[path = "../tests/support/border.rs"]
+mod border;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1930,31 +1958,13 @@ pub(crate) mod tests {
         assert_eq!(binned_buff, linear_buff);
     }
 
-    /// Mirror of the periodic min-image lo/hi classification used in `exchange`.
-    /// Returns -1 for "send lo", +1 for "send hi", 0 for "keep local".
-    fn classify(pos: f64, sub_low: f64, sub_high: f64, box_size: f64, periodic: bool) -> i32 {
-        let half = 0.5 * box_size;
-        let min_image = |delta: f64| -> f64 {
-            if periodic {
-                if delta > half {
-                    delta - box_size
-                } else if delta < -half {
-                    delta + box_size
-                } else {
-                    delta
-                }
-            } else {
-                delta
+    #[test]
+    fn exchange_classification_keeps_nan_local() {
+        for periodic in [false, true] {
+            for rank in 0..4 {
+                let lo = 4.0 * f64::from(rank);
+                assert_eq!(classify(f64::NAN, lo, lo + 4.0, 16.0, periodic), 0);
             }
-        };
-        let disp_lo = min_image(pos - sub_low);
-        let disp_hi = min_image(pos - sub_high);
-        if disp_lo < 0.0 {
-            -1
-        } else if disp_hi >= 0.0 {
-            1
-        } else {
-            0
         }
     }
 
@@ -2314,6 +2324,75 @@ pub(crate) mod tests {
             }
             for op in ops.iter_mut().filter(|op| op.source != -1) {
                 op.recv_buf.copy_from_slice(&self.recv_f64(op.source));
+            }
+        }
+    }
+
+    #[cfg(all(feature = "precision-double", feature = "mpi_backend"))]
+    mod border_ownership {
+        use super::{border::check_border, ThreadComm};
+        use crate::BoundaryType;
+
+        fn check(size: i32, origin: f64, length: f64, boundary: BoundaryType) {
+            std::thread::scope(|scope| {
+                for comm in ThreadComm::grid([size, 1, 1]) {
+                    scope.spawn(move || check_border(comm, origin, length, boundary));
+                }
+            });
+        }
+
+        #[test]
+        fn periodic_migrants() {
+            for size in 2..=7 {
+                for (origin, length) in [(-0.5, 1.0), (0.1, 1.1), (0.0, 1.0)] {
+                    std::thread::scope(|scope| {
+                        for comm in ThreadComm::grid([size, 1, 1]) {
+                            scope
+                                .spawn(move || super::border::check_migrants(comm, origin, length));
+                        }
+                    });
+                }
+            }
+        }
+
+        #[test]
+        fn wrapped_migrant() {
+            std::thread::scope(|scope| {
+                for comm in ThreadComm::grid([4, 1, 1]) {
+                    scope.spawn(move || super::border::check_wrap(comm));
+                }
+            });
+        }
+
+        #[test]
+        fn periodic_01_11() {
+            check(2, 0.1, 1.1, BoundaryType::Periodic);
+        }
+
+        #[test]
+        fn periodic_03_07() {
+            check(2, 0.3, 0.7, BoundaryType::Periodic);
+        }
+
+        #[test]
+        fn periodic_negative_origin() {
+            check(2, -0.2, 0.9, BoundaryType::Periodic);
+        }
+
+        #[test]
+        fn periodic_unit_box() {
+            check(2, 0.0, 1.0, BoundaryType::Periodic);
+        }
+
+        #[test]
+        fn fixed_and_narrow_periodic_subdomains() {
+            for (origin, length) in [(0.1, 1.1), (0.3, 0.7), (-0.2, 0.9), (0.0, 1.0)] {
+                for size in 2..=7 {
+                    check(size, origin, length, BoundaryType::Fixed);
+                    if size > 2 {
+                        check(size, origin, length, BoundaryType::Periodic);
+                    }
+                }
             }
         }
     }

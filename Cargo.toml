@@ -150,3 +150,8 @@ path = "examples/particle_store_facade/main.rs"
 name = "typed_system_labels"
 path = "examples/typed_system_labels/main.rs"
 required-features = ["precision-double"]
+
+[[test]]
+name = "mpi_nonfinite"
+harness = false
+required-features = ["mpi_backend", "precision-double"]

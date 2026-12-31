@@ -73,7 +73,9 @@ fn displacement_exceeded(atoms: &Atom, neighbor: &Neighbor) -> bool {
                 return true;
             }
             let budget = budget_fraction * radius;
-            if dx.mul_add(dx, dy.mul_add(dy, dz * dz)) > budget * budget {
+            // Negated so that a non-finite position, whose displacement is NaN here, counts too.
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
+            if !(dx.mul_add(dx, dy.mul_add(dy, dz * dz)) <= budget * budget) {
                 return true;
             }
         }
@@ -117,7 +119,9 @@ fn displacement_exceeded(atoms: &Atom, neighbor: &Neighbor) -> bool {
             return true;
         }
         let budget = budget_fraction * radius;
-        if dx * dx + dy * dy + dz * dz > budget * budget {
+        // Negated for the same reason.
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
+        if !(dx * dx + dy * dy + dz * dz <= budget * budget) {
             return true;
         }
     }

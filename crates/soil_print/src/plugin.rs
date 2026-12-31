@@ -2,8 +2,10 @@ use crate::{
     check_stage_end_save,
     dump::{write_dump_binary, write_dump_lammps, write_dump_text},
     dump_atoms, output_virial_to_thermo, preflight_restart_input, print_thermo, print_vtp,
-    read_restart, setup_thermo, sync_dump_box, write_restart, DumpConfig, DumpRegistry,
-    RestartConfig, Thermo, ThermoConfig, VtpConfig,
+    read_restart,
+    restart::agree,
+    setup_thermo, sync_dump_box, write_restart, DumpConfig, DumpRegistry, RestartConfig, Thermo,
+    ThermoConfig, VtpConfig,
 };
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
@@ -59,7 +61,8 @@ fn install_print(app: &mut App) {
             let Some(input) = app.get_resource_ref::<soil_core::Input>() else {
                 return Ok(());
             };
-            preflight_restart_input(&restart, &**comm, &input).map_err(AppError::message)
+            agree(&**comm, preflight_restart_input(&restart, &**comm, &input))
+                .map_err(AppError::message)
         },
         ScheduleSetupSet::PostSetup,
     );

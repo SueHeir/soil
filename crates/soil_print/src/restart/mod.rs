@@ -91,6 +91,27 @@ pub fn preflight_restart_input(
     Ok(())
 }
 
+/// Gives every rank the error of the lowest rank that has one; all ranks must call it.
+pub(crate) fn agree(
+    comm: &dyn soil_core::CommBackend,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    let (rank, size) = (comm.rank(), comm.size());
+    let owner = comm.all_reduce_min_f64(f64::from(if result.is_err() { rank } else { size }));
+    if owner == f64::from(size) {
+        return Ok(());
+    }
+    let text = match result {
+        Err(error) if f64::from(rank) == owner => error.into_bytes(),
+        _ => Vec::new(),
+    };
+    let len = comm.all_reduce_sum_f64(text.len() as f64) as usize;
+    let bytes = (0..len)
+        .map(|i| comm.all_reduce_sum_f64(f64::from(text.get(i).copied().unwrap_or(0))) as u8)
+        .collect();
+    Err(String::from_utf8(bytes).expect("the bytes of a string"))
+}
+
 /// Write per-rank restart checkpoints at the configured interval.
 #[allow(clippy::too_many_arguments)]
 pub fn write_restart(

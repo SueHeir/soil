@@ -58,7 +58,7 @@ use soil_print::PrintPlugin;
 app.add_plugins(PrintPlugin);
 ```
 
-Restart files automatically save and restore all `AtomData` extensions registered with the `AtomDataRegistry`. A restart must register the same extensions in the same order; a different number of them is refused.
+Restart files automatically save and restore all `AtomData` extensions registered with the `AtomDataRegistry`. A restart must register the same extensions in the same order; a different number of them is refused. If one rank cannot read its file, all ranks stop with the message of that rank, which names the file.
 
 Steps count from 0. A file is named after the last step done, and the resumed run continues with the next number, so its output files and intervals match those of an uninterrupted run.
 

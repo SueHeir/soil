@@ -634,43 +634,89 @@ pub fn shrink_wrap(atoms: Res<Atom>, mut domain: ResMut<Domain>) {
     shrink_wrap_update_impl(&mut domain, &atoms.pos, atoms.nlocal as usize);
 }
 
+/// Position inside `[low, low + size)` and number of boxes crossed, if finite and countable.
 #[inline]
-fn wrap_periodic(pos: f64, low: f64, size: f64) -> (f64, i32) {
+fn wrap_periodic(pos: f64, low: f64, size: f64) -> Option<(f64, i32)> {
     let high = low + size;
     if size <= 0.0 || (pos >= low && pos < high) {
-        return (pos, 0);
+        return Some((pos, 0));
     }
-    let mut shift = ((pos - low) / size).floor() as i32;
+    let boxes = ((pos - low) / size).floor();
+    if boxes.is_nan() || boxes.abs() >= f64::from(i32::MAX) {
+        return None;
+    }
+    let mut shift = boxes as i32;
     let mut wrapped = pos - f64::from(shift) * size;
     // Sub-ULP below `low` can round up to `high` after adding `size`.
     if wrapped >= high {
         wrapped = low;
         shift += 1;
     }
-    (wrapped, shift)
+    Some((wrapped, shift))
+}
+
+/// Stops every rank with the same message if any rank passes an atom with a bad position.
+fn stop_on_bad_position(comm: &CommResource, atoms: &Atom, bad: Option<usize>) {
+    let (rank, size) = (comm.rank(), comm.size());
+    let owner = comm.all_reduce_min_f64(f64::from(if bad.is_some() { rank } else { size }));
+    if owner == f64::from(size) {
+        return;
+    }
+    let (tag, pos) = match bad {
+        Some(i) if f64::from(rank) == owner => (atoms.tag[i], atoms.pos[i].map(to_f64)),
+        _ => (0, [0.0; 3]),
+    };
+    let tag = comm.all_reduce_sum_f64(f64::from(tag));
+    let pos = pos.map(|x| comm.all_reduce_sum_f64(x));
+    panic!(
+        "position {pos:?} of particle {tag} on rank {owner} is not finite, or too far away to be \
+         wrapped into the periodic domain"
+    );
 }
 
 /// Wrap local atoms across periodic faces and remove out-of-bounds atoms on non-periodic axes.
+///
+/// Stops all ranks if a position is not finite on any axis, or too far away on a periodic one.
 pub fn pbc(
     mut atoms: ResMut<Atom>,
     domain: Res<Domain>,
     registry: Res<AtomDataRegistry>,
     mut comm_state: ResMut<CurrentState<CommState>>,
+    comm: Res<CommResource>,
 ) {
+    let bad = wrap_or_remove(&mut atoms, &domain, &registry, &mut comm_state);
+    stop_on_bad_position(&comm, &atoms, bad);
+}
+
+/// Applies [`pbc`] to the local atoms, up to the first one with a bad position.
+fn wrap_or_remove(
+    atoms: &mut Atom,
+    domain: &Domain,
+    registry: &AtomDataRegistry,
+    comm_state: &mut CurrentState<CommState>,
+) -> Option<usize> {
+    let mut local = atoms.pos[..atoms.nlocal as usize].iter();
+    if let Some(i) = local.position(|pos| !pos.iter().all(|x| x.is_finite())) {
+        return Some(i);
+    }
+
     let low = domain.boundaries_low;
     let high = domain.boundaries_high;
     let size = domain.size;
     let periodic = domain.periodic_flags();
 
     if domain.triclinic {
-        pbc_triclinic(&mut atoms, &domain, &registry, &mut comm_state);
-        return;
+        return pbc_triclinic(atoms, domain, registry, comm_state);
     }
 
     if periodic[0] && periodic[1] && periodic[2] {
         for i in 0..atoms.nlocal as usize {
             for d in 0..3 {
-                let (new_pos, delta) = wrap_periodic(to_f64(atoms.pos[i][d]), low[d], size[d]);
+                let Some((new_pos, delta)) =
+                    wrap_periodic(to_f64(atoms.pos[i][d]), low[d], size[d])
+                else {
+                    return Some(i);
+                };
                 atoms.pos[i][d] = new_pos as Real;
                 atoms.image[i][d] += delta;
             }
@@ -681,11 +727,13 @@ pub fn pbc(
             for d in 0..3 {
                 let coord = to_f64(atoms.pos[i][d]);
                 if periodic[d] {
-                    let (new_pos, delta) = wrap_periodic(coord, low[d], size[d]);
+                    let Some((new_pos, delta)) = wrap_periodic(coord, low[d], size[d]) else {
+                        return Some(i);
+                    };
                     atoms.pos[i][d] = new_pos as Real;
                     atoms.image[i][d] += delta;
                 } else if coord < low[d] || coord >= high[d] {
-                    crate::ParticleStore::new(&mut atoms, &registry)
+                    crate::ParticleStore::new(atoms, registry)
                         .swap_remove(i)
                         .expect("pbc found misaligned particle columns");
                     removed += 1;
@@ -697,6 +745,7 @@ pub fn pbc(
             comm_state.0 = CommState::FullRebuild;
         }
     }
+    None
 }
 
 fn pbc_triclinic(
@@ -704,7 +753,7 @@ fn pbc_triclinic(
     domain: &Domain,
     registry: &AtomDataRegistry,
     comm_state: &mut CurrentState<CommState>,
-) {
+) -> Option<usize> {
     let periodic = domain.periodic_flags();
     let bvel = domain.boundary_vel;
     let mut removed = 0usize;
@@ -715,7 +764,9 @@ fn pbc_triclinic(
         let mut delta = [0i32; 3];
         for d in 0..3 {
             if periodic[d] {
-                let (wrapped, shift) = wrap_periodic(lam[d], 0.0, 1.0);
+                let Some((wrapped, shift)) = wrap_periodic(lam[d], 0.0, 1.0) else {
+                    return Some(i);
+                };
                 lam[d] = wrapped;
                 delta[d] = shift;
             } else if lam[d] < 0.0 || lam[d] >= 1.0 {
@@ -743,6 +794,7 @@ fn pbc_triclinic(
     if removed > 0 {
         comm_state.0 = CommState::FullRebuild;
     }
+    None
 }
 
 #[cfg(test)]
@@ -1404,20 +1456,28 @@ mod tests {
 
     #[test]
     fn wrap_periodic_handles_multi_box_and_sub_ulp() {
-        let (pos, delta) = wrap_periodic(25.5, 0.0, 10.0);
+        let (pos, delta) = wrap_periodic(25.5, 0.0, 10.0).unwrap();
         assert!((pos - 5.5).abs() < 1e-12);
         assert_eq!(delta, 2);
 
-        let (pos, delta) = wrap_periodic(-22.5, 0.0, 10.0);
+        let (pos, delta) = wrap_periodic(-22.5, 0.0, 10.0).unwrap();
         assert!((pos - 7.5).abs() < 1e-12);
         assert_eq!(delta, -3);
 
-        let (pos, delta) = wrap_periodic(-1e-20, 0.0, 10.0);
+        let (pos, delta) = wrap_periodic(-1e-20, 0.0, 10.0).unwrap();
         assert!(
             (0.0..10.0).contains(&pos),
             "wrapped pos out of range: {pos}"
         );
         assert_eq!(delta, 0);
+    }
+
+    #[test]
+    fn wrap_periodic_refuses_positions_without_a_box_count() {
+        for pos in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e30, -1e30] {
+            assert_eq!(wrap_periodic(pos, 0.0, 10.0), None, "{pos}");
+        }
+        assert_eq!(wrap_periodic(2e10, 0.0, 10.0), Some((0.0, 2_000_000_000)));
     }
 
     #[test]

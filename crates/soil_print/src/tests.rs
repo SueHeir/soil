@@ -2,7 +2,7 @@ use super::*;
 use crate::restart::{serialization::read_bincode, write_restart_inner, RestartData};
 use crate::thermo::{capitalize, default_columns, parse_thermo_column, print_thermo, setup_thermo};
 use grass_app::prelude::*;
-use grass_scheduler::{Res, Scheduler};
+use grass_scheduler::{Res, ResMut, Scheduler};
 use soil_core::{
     apply_permutation_in_place, Accum, Atom, AtomData, AtomDataRegistry, AtomPlugin, CommResource,
     Config, Domain, DomainPlugin, GroupPlugin, GroupRegistry, Input, Neighbor, NeighborPlugin,
@@ -465,7 +465,7 @@ fn production_read_restart_constructs_complete_zero_image_rows() {
             .get_resource_ref::<RunState>()
             .unwrap()
             .total_cycle,
-        step
+        step + 1
     );
 
     let _ = fs::remove_dir_all(&output_dir);
@@ -861,4 +861,75 @@ fn a_restart_with_other_per_atom_columns_names_the_mismatch() {
             "{message}"
         );
     });
+}
+
+/// Runs `steps` steps that each move one atom by 0.5, writes every step, and returns the numbers
+/// of the steps.
+fn numbered_steps(output_dir: &std::path::Path, steps: usize, read: bool) -> Vec<usize> {
+    let mut app = App::new();
+    app.add_resource(Config::from_str(&format!(
+        "[domain]\nx_high = 10.0\ny_high = 10.0\nz_high = 10.0\n\
+         [dump]\ninterval = 1\nformat = \"text\"\n\
+         [restart]\ninterval = 1\nformat = \"json\"\nread = {read}\n\
+         [run]\nsteps = {steps}\ndt = 0.5\n"
+    )));
+    app.add_resource(CommResource(Box::new(SingleProcessComm::new())));
+    app.add_resource(Input {
+        filename: String::new(),
+        output_dir: Some(output_dir.to_string_lossy().into_owned()),
+    });
+    app.add_plugins(AtomPlugin)
+        .add_plugins(DomainPlugin)
+        .add_plugins(NeighborPlugin)
+        .add_plugins(GroupPlugin)
+        .add_plugins(RunPlugin)
+        .add_plugins(PrintPlugin);
+    soil_core::register_atom_data_in_app(&mut app, GenericColumn::default());
+    if !read {
+        push_tagged_atom(&app, 1, 1.0);
+    }
+    let numbers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&numbers);
+    app.add_update_system(
+        move |mut atoms: ResMut<Atom>, run_state: Res<RunState>| {
+            atoms.pos[0][0] += 0.5;
+            sink.lock().unwrap().push(run_state.total_cycle);
+        },
+        ParticleSimScheduleSet::InitialIntegration,
+    );
+    app.start();
+    let numbers = numbers.lock().unwrap().clone();
+    numbers
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "requires host filesystem access disabled under Miri isolation"
+)]
+fn a_resumed_run_continues_the_step_numbers() {
+    let base = std::env::temp_dir().join(format!("soil_step_numbers_{}", std::process::id()));
+    let (whole, parts) = (base.join("whole"), base.join("parts"));
+    let expected = numbered_steps(&whole, 7, false);
+    let mut resumed = numbered_steps(&parts, 3, false);
+    resumed.extend(numbered_steps(&parts, 2, true));
+    resumed.extend(numbered_steps(&parts, 2, true));
+
+    let files = |run: &std::path::Path, kind: &str| {
+        let entries = fs::read_dir(run.join(kind)).unwrap();
+        let mut files: Vec<_> = entries
+            .map(|entry| entry.unwrap())
+            .map(|entry| (entry.file_name(), fs::read_to_string(entry.path()).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let kinds = ["dump", "restart"];
+    let [same_dumps, same_checkpoints] =
+        kinds.map(|kind| files(&whole, kind) == files(&parts, kind));
+    fs::remove_dir_all(&base).unwrap();
+    assert_eq!(expected, [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(resumed, expected);
+    assert!(same_dumps, "dump files");
+    assert!(same_checkpoints, "checkpoints");
 }

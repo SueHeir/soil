@@ -255,7 +255,8 @@ pub fn read_restart(
     restore_static_groups(&data.static_groups, &atoms, &registry)
         .unwrap_or_else(|error| panic!("restart file '{filename}': {error}"));
 
-    run_state.total_cycle = total_cycle;
+    // The file holds the number of the last step done; the run continues with the next one.
+    run_state.total_cycle = total_cycle + 1;
     if rank == 0 {
         println!("Restart: loaded {} atoms from step {}", n, total_cycle);
     }

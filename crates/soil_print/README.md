@@ -60,6 +60,8 @@ app.add_plugins(PrintPlugin);
 
 Restart files automatically save and restore all `AtomData` extensions registered with the `AtomDataRegistry`. A restart must register the same extensions in the same order; a different number of them is refused.
 
+Steps count from 0. A file is named after the last step done, and the resumed run continues with the next number, so its output files and intervals match those of an uninterrupted run.
+
 ### Groups across a restart
 
 The `[[group]]` list may change between writing and reading a restart file. Static region groups (`dynamic = false`) are matched by name and definition (types and region), not by position in the list:

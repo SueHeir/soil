@@ -7,7 +7,12 @@
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 use soil_core::*;
-use std::process::Command;
+use std::{
+    io::Write,
+    os::unix::process::ExitStatusExt,
+    process::{Command, ExitStatus},
+    sync::{Mutex, PoisonError},
+};
 
 const CHILD: &str = "SOIL_RANK_EDGES_CHILD";
 
@@ -192,6 +197,10 @@ fn check_typed_box() {
 const HIGHER: (f64, f64) = (0.3, 0.82);
 const LOWER: (f64, f64) = (0.1, 0.41);
 
+/// Held during a launch: two jobs whose `mpirun` process ids give the same job number share the
+/// shared-memory files of Open MPI and crash each other.
+static ONE_JOB: Mutex<()> = Mutex::new(());
+
 /// Runs `check` under `mpirun` on each number of ranks.
 fn on_ranks(name: &str, sizes: &[i32], check: fn()) {
     if std::env::var_os(CHILD).is_some() {
@@ -199,23 +208,45 @@ fn on_ranks(name: &str, sizes: &[i32], check: fn()) {
         finalize_mpi();
         return;
     }
-    for size in sizes {
-        let output = Command::new("mpirun")
-            .args([
-                "--timeout",
-                "60",
-                "--oversubscribe",
-                "-np",
-                &size.to_string(),
-            ])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture", "--quiet"])
-            .env(CHILD, "1")
-            .output()
-            .expect("mpirun is required");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{name} on {size} ranks: {stderr}");
+    for &size in sizes {
+        let _one_job = ONE_JOB.lock().unwrap_or_else(PoisonError::into_inner);
+        let Err((message, by_signal)) = launch(name, size) else {
+            continue;
+        };
+        assert!(by_signal, "{message}");
+        // Not `eprintln!`, whose output the harness hides if the test passes.
+        let notice = format!("{message}\nrepeated once\n");
+        std::io::stderr().write_all(notice.as_bytes()).unwrap();
+        if let Err((second, _)) = launch(name, size) {
+            panic!("{second}\nafter a first launch that failed too: {message}");
+        }
     }
+}
+
+/// One launch. An error holds its message and whether a signal ended a rank without any panic.
+fn launch(name: &str, size: i32) -> Result<(), (String, bool)> {
+    let output = Command::new("mpirun")
+        .args(["--timeout", "60", "--oversubscribe", "-np"])
+        .arg(size.to_string())
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--quiet"])
+        .env(CHILD, "1")
+        .output()
+        .expect("mpirun is required");
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // `mpirun` ends with 128 + the signal that ended a rank.
+    let signal = output.status.code().map_or(0, |code| code - 128);
+    let by_signal = (1..=64).contains(&signal);
+    let cause = if by_signal {
+        format!("a rank ended by {}", ExitStatus::from_raw(signal))
+    } else {
+        format!("mpirun ended with {}", output.status)
+    };
+    let message = format!("{name} on {size} ranks: {cause}\n{stderr}");
+    Err((message, by_signal && !stderr.contains("panicked at")))
 }
 
 #[test]

@@ -70,6 +70,12 @@ their members when atoms change rank before and after a checkpoint, for
 unchanged, reordered, added, removed and edited groups, for checkpoints without
 membership, and with ranks that own no atoms.
 
+## restart_contacts
+
+MPI restart test, run in CI on 1, 2 and 4 ranks: a run resumed from a checkpoint
+must match the uninterrupted run, also when its config inserts no atoms, for bins
+narrower and wider than the contact cutoff and for a halo widened by a plugin.
+
 ## exchange_multihop_gate
 
 MPI release-build validation that a required two-rank atom migration stops with

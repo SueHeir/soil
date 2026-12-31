@@ -103,6 +103,11 @@ path = "examples/group_restart/main.rs"
 required-features = ["mpi_backend", "precision-double"]
 
 [[example]]
+name = "restart_contacts"
+path = "examples/restart_contacts/main.rs"
+required-features = ["mpi_backend", "precision-double"]
+
+[[example]]
 name = "tree_farfield_proof"
 path = "examples/tree_farfield_proof/main.rs"
 required-features = ["precision-double"]

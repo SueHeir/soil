@@ -62,6 +62,8 @@ Restart files automatically save and restore all `AtomData` extensions registere
 
 Steps count from 0. A file is named after the last step done, and the resumed run continues with the next number, so its output files and intervals match those of an uninterrupted run.
 
+The contact cutoff, halo and neighbor bins are computed again from the atoms of the restart file, so the log of a resumed run shows them twice. The config need not insert any atoms.
+
 ### Groups across a restart
 
 The `[[group]]` list may change between writing and reading a restart file. Static region groups (`dynamic = false`) are matched by name and definition (types and region), not by position in the list:

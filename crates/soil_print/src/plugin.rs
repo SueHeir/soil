@@ -7,7 +7,9 @@ use crate::{
 };
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
-use soil_core::{Config, ParticleSimScheduleSet, ScheduleSetupSet, UPDATE_CYCLE};
+use soil_core::{
+    repeat_neighbor_setup, Config, ParticleSimScheduleSet, ScheduleSetupSet, UPDATE_CYCLE,
+};
 
 /// Output plugin registering thermo, dump, restart, and VTP systems.
 pub struct PrintPlugin;
@@ -30,6 +32,11 @@ impl Plugin for PrintPlugin {
         install_print(app);
         Ok(())
     }
+}
+
+/// Whether [`read_restart`] loads a checkpoint in this stage.
+fn resumes(config: Res<RestartConfig>, manager: Res<SchedulerManager>) -> bool {
+    config.read && manager.index == 0
 }
 
 fn install_print(app: &mut App) {
@@ -61,6 +68,11 @@ fn install_print(app: &mut App) {
         .add_setup_system(setup_thermo, ScheduleSetupSet::PostSetup)
         .add_setup_system(
             read_restart.run_if(first_stage_only()),
+            ScheduleSetupSet::PostSetup,
+        )
+        // Must directly follow `read_restart`: setup systems of one set run in registration order.
+        .add_setup_system(
+            repeat_neighbor_setup.run_if(resumes),
             ScheduleSetupSet::PostSetup,
         )
         .add_setup_system(sync_dump_box, ScheduleSetupSet::PostSetup)

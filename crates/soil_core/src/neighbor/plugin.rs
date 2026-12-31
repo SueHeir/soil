@@ -162,6 +162,24 @@ pub fn neighbor_read_input(
     }
 }
 
+/// Repeats [`neighbor_setup`] after the atoms it saw were replaced, without keeping their halo width.
+pub fn repeat_neighbor_setup(
+    config: Option<Res<NeighborConfig>>,
+    neighbor: Option<ResMut<Neighbor>>,
+    mut domain: ResMut<Domain>,
+    atoms: ResMut<Atom>,
+    comm: Res<CommResource>,
+) {
+    let (Some(config), Some(neighbor)) = (config, neighbor) else {
+        return;
+    };
+    // A different value was set by a plugin since, so it must stay.
+    if domain.ghost_cutoff == neighbor.ghost_cutoff {
+        domain.ghost_cutoff = neighbor.requested_ghost_cutoff;
+    }
+    neighbor_setup(config, neighbor, domain, atoms, comm);
+}
+
 /// Computes the bin grid, ghost cutoff, and stencil from the global maximum atom cutoff radius.
 pub fn neighbor_setup(
     _config: Res<NeighborConfig>,
@@ -187,6 +205,7 @@ pub fn neighbor_setup(
     } else {
         0.0
     };
+    neighbor.requested_ghost_cutoff = domain.ghost_cutoff;
     let ghost_cut = (max_cutoff + 2.0 * displacement_buffer).max(domain.ghost_cutoff);
     neighbor.ghost_cutoff = ghost_cut;
     neighbor.cached_max_cutoff = max_cutoff;

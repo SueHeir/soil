@@ -94,6 +94,8 @@ pub struct Neighbor {
     pub(super) bin_ghosts_before: Vec<u32>,
     /// Whether rebuilds fill the bins but not the pair list.
     pub(super) skip_pair_list: bool,
+    /// `Domain::ghost_cutoff` before the last `neighbor_setup` raised it.
+    pub(super) requested_ghost_cutoff: f64,
 }
 
 impl Default for Neighbor {
@@ -151,6 +153,7 @@ impl Neighbor {
             has_built: false,
             bin_ghosts_before: Vec::new(),
             skip_pair_list: false,
+            requested_ghost_cutoff: 0.0,
         }
     }
 

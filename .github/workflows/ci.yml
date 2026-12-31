@@ -64,6 +64,13 @@ jobs:
             mpirun --oversubscribe -n "$ranks" target/release/examples/group_restart
           done
 
+      - name: Run restart_contacts example on 1, 2 and 4 ranks
+        run: |
+          cargo build --release --example restart_contacts
+          for ranks in 1 2 4; do
+            mpirun --oversubscribe -n "$ranks" target/release/examples/restart_contacts
+          done
+
   precision:
     name: serial + precision modes (double / single / mixed)
     runs-on: ubuntu-latest

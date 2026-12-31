@@ -91,8 +91,9 @@ jobs:
       - name: cargo test (serial, precision-double)
         run: cargo test --workspace --no-default-features --features precision-double
 
-      - name: cargo check (serial, precision-single)
-        run: cargo check --workspace --no-default-features --features precision-single
+      # Not the examples: some of them need double precision.
+      - name: cargo test (serial, precision-single)
+        run: cargo test --workspace --lib --tests --no-default-features --features precision-single
 
-      - name: cargo check (serial, precision-mixed)
-        run: cargo check --workspace --no-default-features --features precision-mixed
+      - name: cargo test (serial, precision-mixed)
+        run: cargo test --workspace --lib --tests --no-default-features --features precision-mixed

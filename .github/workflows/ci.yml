@@ -71,6 +71,13 @@ jobs:
             mpirun --oversubscribe -n "$ranks" target/release/examples/restart_contacts
           done
 
+      - name: Run insertion_rollback example on 1, 2 and 4 ranks
+        run: |
+          cargo build --release --example insertion_rollback
+          for ranks in 1 2 4; do
+            mpirun --oversubscribe -n "$ranks" target/release/examples/insertion_rollback
+          done
+
   precision:
     name: serial + precision modes (double / single / mixed)
     runs-on: ubuntu-latest

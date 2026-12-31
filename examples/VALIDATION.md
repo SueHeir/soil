@@ -76,6 +76,12 @@ MPI restart test, run in CI on 1, 2 and 4 ranks: a run resumed from a checkpoint
 must match the uninterrupted run, also when its config inserts no atoms, for bins
 narrower and wider than the contact cutoff and for a halo widened by a plugin.
 
+## insertion_rollback
+
+MPI test, run in CI on 1, 2 and 4 ranks: when an extension fails in the middle of
+an insertion on one rank, every value on every rank must stay as it was, and the
+run must then match, bit for bit, one in which nothing failed.
+
 ## exchange_multihop_gate
 
 MPI release-build validation that a required two-rank atom migration stops with

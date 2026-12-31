@@ -116,7 +116,12 @@ pub trait AtomData: Any {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// Append one default row, used when an extension is registered late.
+    /// Append one default row, used for a new particle and when an extension is
+    /// registered late.
+    ///
+    /// This may only add a row: a failed insertion is undone with
+    /// [`truncate`](Self::truncate), which cannot bring back rows or other state
+    /// that this method removed or changed.
     ///
     /// # Safety
     ///
@@ -520,6 +525,43 @@ impl AtomDataRegistry {
         self.stores
             .iter()
             .all(|(_, cell)| cell.borrow().len() == expected)
+    }
+
+    /// Checks that every column of every extension has `expected` rows.
+    fn validate_columns(&self, expected: usize) -> Result<(), AtomDataRegistrationError> {
+        let mut stores = self.stores.iter();
+        stores.try_for_each(|(_, cell)| cell.borrow().validate_rows(expected))
+    }
+
+    /// Panics if an extension has fewer than `before` rows.
+    fn assert_no_rows_lost(&self, before: usize) {
+        for (_, cell) in &self.stores {
+            let store = cell.borrow();
+            if store.len() < before {
+                let error = store.validate_rows(before).err();
+                let type_name = match &error {
+                    Some(AtomDataRegistrationError::RowCountMismatch { type_name, .. }) => {
+                        type_name
+                    }
+                    _ => "an extension",
+                };
+                panic!(
+                    "`{type_name}` removed rows while a particle was added: {} of {before} are \
+                     left. AtomData::push_default may only add a row.",
+                    store.len()
+                );
+            }
+        }
+    }
+
+    /// Bits of all packed values of row `i`.
+    #[cfg(debug_assertions)]
+    fn row_bits(&self, i: Option<usize>) -> Vec<u64> {
+        let mut row = Vec::new();
+        if let Some(i) = i {
+            self.pack_all(i, &mut row);
+        }
+        row.into_iter().map(f64::to_bits).collect()
     }
 
     /// Capture every extension before a fallible structural operation.
@@ -1303,17 +1345,47 @@ impl<'a> ParticleStore<'a> {
     /// collective accounting; a rank-local append must not guess a global
     /// total.  The facade installs that authoritative value only if both core
     /// and every extension accepted their new aligned row.
+    ///
+    /// The cost does not depend on the number of particles: a failed append is
+    /// undone by cutting off the new rows, not from a copy. This relies on
+    /// [`AtomData::push_default`] to only add a row.
+    ///
+    /// # Panics
+    ///
+    /// If an extension removed rows, because the old state is then lost. Debug
+    /// builds also check that the last existing row is unchanged.
     pub fn push_default_local(&mut self, global_natoms: u64) -> Result<(), ParticleStoreError> {
         if !self.has_valid_layout() || self.atoms.nghost != 0 {
             return Err(ParticleStoreError::InvalidStructuralOperation);
         }
-        let expected = self.atoms.len() + 1;
-        self.structural_transaction(expected, |atoms, registry| {
-            atoms.push_default_row();
-            registry.push_default_all();
-            atoms.nlocal += 1;
-            atoms.natoms = global_natoms;
-        })
+        let before = self.atoms.len();
+        #[cfg(debug_assertions)]
+        let last_row = self.registry.row_bits(before.checked_sub(1));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.atoms.push_default_row();
+            self.registry.push_default_all();
+        }));
+        let complete = result.is_ok() && self.registry.validate_columns(before + 1).is_ok();
+        // Truncation can refill a store that lost rows, so this comes first.
+        self.registry.assert_no_rows_lost(before);
+        if !complete {
+            self.atoms.truncate_to(before);
+            self.registry.truncate_all(before);
+            if let Err(error) = self.registry.validate_columns(before) {
+                panic!("a failed insertion cannot be undone: {error}");
+            }
+        }
+        #[cfg(debug_assertions)]
+        assert!(
+            self.registry.row_bits(before.checked_sub(1)) == last_row,
+            "AtomData::push_default changed a row that existed before"
+        );
+        if !complete {
+            return Err(ParticleStoreError::MalformedExtensionRecord);
+        }
+        self.atoms.nlocal += 1;
+        self.atoms.natoms = global_natoms;
+        Ok(())
     }
 
     /// Replace the complete local core state and its restart extension rows.
@@ -1998,6 +2070,157 @@ mod tests {
             (0, 0, 0)
         );
         assert!(failing_registry.validate_rows(0));
+    }
+
+    /// What a fixture does when it has [`Misbehaving::LIMIT`] rows and gets another one.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fault {
+        /// Fills one of its two columns, then panics.
+        Panic,
+        /// Fills one of its two columns and returns.
+        HalfRow,
+        /// Drops a row, then panics.
+        DropRow,
+        /// Changes an older row.
+        ChangeRow,
+    }
+
+    #[derive(Clone)]
+    struct Misbehaving {
+        fault: Fault,
+        first: Vec<f64>,
+        second: Vec<f64>,
+    }
+
+    impl Misbehaving {
+        const LIMIT: usize = 5;
+    }
+
+    impl AtomData for Misbehaving {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn snapshot(&self) -> Box<dyn AtomData> {
+            assert!(self.first.len() < 2, "an insertion must not copy all rows");
+            Box::new(self.clone())
+        }
+        fn len(&self) -> usize {
+            self.first.len()
+        }
+        fn validate_rows(&self, expected: usize) -> Result<(), AtomDataRegistrationError> {
+            match [&self.first, &self.second].map(Vec::len) {
+                [a, b] if a == expected && b == expected => Ok(()),
+                [actual, _] => Err(AtomDataRegistrationError::RowCountMismatch {
+                    type_name: std::any::type_name::<Self>(),
+                    expected,
+                    actual,
+                }),
+            }
+        }
+        unsafe fn push_default(&mut self) {
+            let value = 10.0 + self.first.len() as f64;
+            if self.first.len() == Self::LIMIT {
+                match self.fault {
+                    Fault::Panic => {
+                        self.first.push(value);
+                        panic!("simulated failure");
+                    }
+                    Fault::HalfRow => return self.first.push(value),
+                    Fault::DropRow => {
+                        self.first.pop();
+                        self.second.pop();
+                        panic!("simulated failure");
+                    }
+                    Fault::ChangeRow => self.first[Self::LIMIT - 1] = -1.0,
+                }
+            }
+            self.first.push(value);
+            self.second.push(-value);
+        }
+        unsafe fn truncate(&mut self, n: usize) {
+            // Grows as well, as stores of bonds and contacts do.
+            self.first.resize(n, 0.0);
+            self.second.resize(n, 0.0);
+        }
+        unsafe fn swap_remove(&mut self, i: usize) {
+            self.first.swap_remove(i);
+            self.second.swap_remove(i);
+        }
+        fn pack(&self, i: usize, buf: &mut Vec<f64>) {
+            buf.extend([self.first[i], self.second[i]]);
+        }
+        unsafe fn unpack(&mut self, buf: &[f64]) -> usize {
+            self.first.push(buf[0]);
+            self.second.push(buf[1]);
+            2
+        }
+        unsafe fn apply_permutation(&mut self, _perm: &[usize], _n: usize) {}
+    }
+
+    /// Inserts particles until the store misbehaves, between two sound stores.
+    fn insert_until(fault: Fault) -> (Atom, AtomDataRegistry, Result<(), ParticleStoreError>) {
+        let mut atoms = Atom::new();
+        let mut registry = AtomDataRegistry::new();
+        registry.try_register(ManualRows::default(), 0).unwrap();
+        let (first, second) = (Vec::new(), Vec::new());
+        registry
+            .try_register(
+                Misbehaving {
+                    fault,
+                    first,
+                    second,
+                },
+                0,
+            )
+            .unwrap();
+        registry
+            .try_register(ManualMultiColumnRows::default(), 0)
+            .unwrap();
+        for n in 0..Misbehaving::LIMIT {
+            ParticleStore::new(&mut atoms, &registry)
+                .push_default_local(n as u64 + 1)
+                .unwrap();
+            atoms.tag[n] = 100 + n as u32;
+            atoms.pos[n] = [n as Real; 3];
+            registry.get_mut::<ManualRows>().unwrap().rows[n] = n as f64;
+        }
+        let result = ParticleStore::new(&mut atoms, &registry).push_default_local(99);
+        (atoms, registry, result)
+    }
+
+    #[test]
+    fn a_failed_insertion_leaves_every_row_and_count_unchanged() {
+        for fault in [Fault::Panic, Fault::HalfRow] {
+            let (atoms, registry, result) = insert_until(fault);
+            assert_eq!(result, Err(ParticleStoreError::MalformedExtensionRecord));
+            assert_eq!((atoms.nlocal, atoms.nghost, atoms.natoms), (5, 0, 5));
+            assert!(atoms.validate_rows() && atoms.len() == 5);
+            assert_eq!(atoms.tag, vec![100, 101, 102, 103, 104]);
+            assert_eq!(atoms.pos[4], [4.0; 3]);
+            let rows = &registry.get::<ManualRows>().unwrap().rows;
+            assert_eq!(*rows, [0.0, 1.0, 2.0, 3.0, 4.0]);
+            let rows = registry.get::<Misbehaving>().unwrap();
+            assert_eq!(rows.first, [10.0, 11.0, 12.0, 13.0, 14.0], "{fault:?}");
+            assert_eq!(rows.second, [-10.0, -11.0, -12.0, -13.0, -14.0]);
+            let rows = registry.get::<ManualMultiColumnRows>().unwrap();
+            assert_eq!((rows.scalar.len(), rows.vector.len()), (5, 5));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Misbehaving` removed rows")]
+    fn an_insertion_that_loses_rows_stops_the_run() {
+        let _ = insert_until(Fault::DropRow);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "changed a row that existed before")]
+    fn an_insertion_that_changes_rows_stops_a_debug_run() {
+        let _ = insert_until(Fault::ChangeRow);
     }
 
     #[test]

@@ -3,7 +3,31 @@
 use grass_scheduler::prelude::*;
 
 use super::{real_to_f64, real_vec3, Neighbor};
-use crate::{Atom, CommResource, CommState, Domain, Real};
+use crate::{Atom, CommResource, CommState, CommTopology, Domain, Real};
+
+/// Largest cutoff radius on any rank, 0 without particles.
+pub(super) fn global_max_radius(radii: &[Real], comm: &CommResource) -> f64 {
+    let local_max = radii.iter().map(|&r| real_to_f64(r)).fold(0.0, f64::max);
+    -comm.all_reduce_min_f64(-local_max)
+}
+
+/// Widens the grid and halo before sorting and exchanging ghosts on a full rebuild.
+pub(super) fn refresh_cutoff(
+    atoms: Res<Atom>,
+    mut neighbor: ResMut<Neighbor>,
+    mut domain: ResMut<Domain>,
+    comm: Res<CommResource>,
+    topology: Option<ResMut<CommTopology>>,
+) {
+    let radius = global_max_radius(&atoms.cutoff_radius[..atoms.nlocal() as usize], &comm);
+    if 2.0 * radius * neighbor.skin_fraction > neighbor.cached_max_cutoff {
+        super::plugin::configure_grid(&mut neighbor, &mut domain, &comm, radius, false);
+        // Borders must recalculate how many subdomains the wider halo spans.
+        if let Some(mut topology) = topology {
+            topology.maxneed = [0; 3];
+        }
+    }
+}
 
 /// Snapshots local positions and cutoff radii for displacement-based rebuild checks.
 pub(super) fn save_build_positions(atoms: &Atom, neighbor: &mut Neighbor) {

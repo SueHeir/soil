@@ -6,7 +6,8 @@ use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 
 use super::{
-    bin_neighbor_list, decide_rebuild, real_to_f64, sort_atoms_by_bin, Neighbor, NeighborConfig,
+    bin_neighbor_list, decide_rebuild, rebuild::global_max_radius, sort_atoms_by_bin, Neighbor,
+    NeighborConfig,
 };
 use crate::{
     Atom, CommResource, CommState, Config, Domain, ParticleSimScheduleSet, ScheduleSetupSet,
@@ -81,6 +82,12 @@ distance_kernel = "scalar""#,
                 .before(crate::remove_ghost_atoms)
                 .run_if(in_state(CommState::CommunicateOnly)),
             ParticleSimScheduleSet::PreExchange,
+        );
+        app.add_update_system(
+            super::rebuild::refresh_cutoff
+                .before(SORT_ATOMS)
+                .run_if(in_state(CommState::FullRebuild)),
+            ParticleSimScheduleSet::PreNeighbor,
         );
         app.add_update_system(
             sort_atoms_by_bin.label(SORT_ATOMS).before(crate::BORDERS),
@@ -189,12 +196,20 @@ pub fn neighbor_setup(
     comm: Res<CommResource>,
 ) {
     // Global max via negated min: at PostSetup atoms may only exist on rank 0.
-    let local_max_skin = atoms
-        .cutoff_radius
-        .iter()
-        .map(|&c| real_to_f64(c))
-        .fold(0.0f64, f64::max);
-    let max_skin = -comm.all_reduce_min_f64(-local_max_skin);
+    let max_skin = global_max_radius(&atoms.cutoff_radius, &comm);
+    neighbor.requested_ghost_cutoff = domain.ghost_cutoff;
+    let report = comm.rank() == 0;
+    configure_grid(&mut neighbor, &mut domain, &comm, max_skin, report);
+}
+
+/// Sets the cutoffs and the bins for the largest cutoff radius `max_skin`.
+pub(super) fn configure_grid(
+    neighbor: &mut Neighbor,
+    domain: &mut Domain,
+    comm: &CommResource,
+    max_skin: f64,
+    report: bool,
+) {
     let max_cutoff = if max_skin > 0.0 {
         2.0 * max_skin * neighbor.skin_fraction
     } else {
@@ -205,12 +220,11 @@ pub fn neighbor_setup(
     } else {
         0.0
     };
-    neighbor.requested_ghost_cutoff = domain.ghost_cutoff;
     let ghost_cut = (max_cutoff + 2.0 * displacement_buffer).max(domain.ghost_cutoff);
     neighbor.ghost_cutoff = ghost_cut;
     neighbor.cached_max_cutoff = max_cutoff;
     domain.ghost_cutoff = ghost_cut;
-    if comm.rank() == 0 {
+    if report {
         println!(
             "Neighbor: ghost_cutoff={:.4} (pair_cutoff={:.4} + buffer={:.4})",
             ghost_cut,
@@ -232,17 +246,17 @@ pub fn neighbor_setup(
     if (domain.sub_length[0] / min_bin < 1.0
         || domain.sub_length[1] / min_bin < 1.0
         || domain.sub_length[2] / min_bin < 1.0)
-        && comm.rank() == 0
+        && report
     {
         println!(
             "WARNING: subdomain smaller than bin_size in at least one dimension, clamping to 1 bin"
         );
     }
 
-    super::grid::compute_bin_grid(&mut neighbor, &domain, comm.size());
+    super::grid::compute_bin_grid(neighbor, domain, comm.size());
     neighbor.pbc_flags = domain.periodic_flags();
 
-    if comm.rank() == 0 {
+    if report {
         println!(
             "Neighbor: bins {}x{}x{} (with ghost layers), {} forward stencil cells",
             neighbor.bin_count[0],

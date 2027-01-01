@@ -147,30 +147,58 @@ fn check_tilted_faces() {
     }
 }
 
-/// Ordinary crossings of the faces of a first subdomain that is wider than half the box.
+/// Ordinary crossings of the borders of a first subdomain that is about as wide as half the box, or
+/// wider, in a straight and in a tilted box.
 fn check_wide_subdomain() {
+    for width in [0.4, 0.49, 0.499999, 0.5, 0.500001, 0.51, 0.7] {
+        for tilt in [[0.0; 3], [0.3, 0.1, -0.2]] {
+            for distance in [1e-5, 1e-4, 0.02] {
+                check_width(width, tilt, distance);
+            }
+        }
+    }
+}
+
+/// Particles that go `distance` beyond the borders of the ranks at both ends of the box.
+fn check_width(width: f64, tilt: [f64; 3], distance: f64) {
     let mut domain = domain(0.0, 1.0);
     let comm = MpiCommBackend::new(get_mpi_world());
     let (rank, size) = (comm.rank(), comm.size());
     let plane = |r: i32| match r {
         0 => 0.0,
         r if r == size => 1.0,
-        r => 1.0 - 0.1 * f64::from(size - r),
+        r => width + (1.0 - width) * f64::from(r - 1) / f64::from(size - 1),
     };
     domain.sub_domain_low[0] = plane(rank);
     domain.sub_domain_high[0] = plane(rank + 1);
-    let second = 1 % size;
+    domain.sub_lamda_low[0] = plane(rank);
+    domain.sub_lamda_high[0] = plane(rank + 1);
+    domain.triclinic = tilt != [0.0; 3];
+    domain.tilt = tilt;
+    let at = |x: f64| {
+        let lamda = [x, 0.5, 0.5];
+        let pos = if tilt == [0.0; 3] {
+            lamda
+        } else {
+            domain.lamda2x(lamda)
+        };
+        pos.map(|x| x as Real)
+    };
     let probes = [
-        (0, [(plane(1) + 1e-4) as Real, 0.5, 0.5]),
-        (0, [-1e-4 as Real, 0.5, 0.5]),
-        (1, [(plane(1) - 1e-4) as Real, 0.5, 0.5]),
-        (-1, [1.0001 as Real, 0.5, 0.5]),
+        (0, at(plane(1) + distance)),
+        (0, at(-distance)),
+        (1, at(plane(1) - distance)),
+        (-1, at(1.0 + distance)),
     ];
     let (own, total) = migrate(domain, &probes);
-    let owners = [second, size - 1, 0, 0];
+    let owners = [1 % size, size - 1, 0, 0];
     let tags: Vec<_> = own.iter().map(|&(tag, _)| tag).collect();
     let expected: Vec<_> = (0..4).filter(|&tag| owners[tag as usize] == rank).collect();
-    assert_eq!((tags, total), (expected, 4), "rank {rank}");
+    assert_eq!(
+        (tags, total),
+        (expected, 4),
+        "rank {rank}, width {width}, tilt {tilt:?}, distance {distance}"
+    );
 }
 
 /// A particle at exactly `high`, in boxes whose low + size is another number.

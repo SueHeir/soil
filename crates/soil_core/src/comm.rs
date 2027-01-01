@@ -1596,7 +1596,29 @@ fn exchange_same_neighbor(
     );
 }
 
+/// The way on which [`exchange`] sends a particle along an axis with `ranks` ranks: to the lower
+/// (-1) or upper (1) neighbor of the rank that owns `[sub_lo, sub_hi)`, or 0 if it stays.
+#[cfg(feature = "mpi_backend")]
+fn direction(
+    coord: f64,
+    [sub_lo, sub_hi]: [f64; 2],
+    box_size: f64,
+    periodic: bool,
+    ranks: usize,
+) -> i32 {
+    let direction = classify(coord, sub_lo, sub_hi, box_size, periodic);
+    // With two ranks both faces lead to the same rank.
+    if periodic && ranks > 2 && direction != 0 {
+        nearer_face(coord, sub_lo, sub_hi, box_size)
+    } else {
+        direction
+    }
+}
+
 /// Return -1 for a lower neighbor, 1 for an upper neighbor, or 0 for local ownership.
+///
+/// On a periodic axis, this takes the nearest image of the lower border first, which is wrong beyond
+/// the upper border of a subdomain that is about half as long as the box; see [`nearer_face`].
 #[cfg(any(feature = "mpi_backend", test))]
 fn classify(coord: f64, sub_lo: f64, sub_hi: f64, box_size: f64, periodic: bool) -> i32 {
     // Sent on, a NaN would vanish at a fixed end or circle on a periodic axis.
@@ -1634,8 +1656,7 @@ fn classify(coord: f64, sub_lo: f64, sub_hi: f64, box_size: f64, periodic: bool)
     }
 }
 
-/// [`classify`] for a coordinate outside a subdomain wider than half its periodic box: the nearer
-/// face, measured from the face just crossed.
+/// The way to the nearer border of a subdomain, for a coordinate outside it on a periodic axis.
 #[cfg(feature = "mpi_backend")]
 fn nearer_face(coord: f64, sub_lo: f64, sub_hi: f64, box_size: f64) -> i32 {
     let below = coord < sub_lo;
@@ -1692,9 +1713,6 @@ pub fn exchange(
         } else {
             (domain.sub_domain_low[dim], domain.sub_domain_high[dim])
         };
-        // With two ranks both faces lead to the same rank.
-        let wide = periodic && decomp[dim] > 2 && 2.0 * (sub_hi - sub_lo) > box_size;
-
         for i in (0..atoms.nlocal as usize).rev() {
             let pr = atoms.pos[i];
             let pf = [to_f64(pr[0]), to_f64(pr[1]), to_f64(pr[2])];
@@ -1703,10 +1721,8 @@ pub fn exchange(
             } else {
                 pf[dim]
             };
-            let mut direction = classify(coord, sub_lo, sub_hi, box_size, periodic);
-            if wide && direction != 0 {
-                direction = nearer_face(coord, sub_lo, sub_hi, box_size);
-            }
+            let ranks = decomp[dim] as usize;
+            let direction = direction(coord, [sub_lo, sub_hi], box_size, periodic, ranks);
             if direction < 0 {
                 lo_count += 1;
                 ParticleStore::new(&mut atoms, &registry)

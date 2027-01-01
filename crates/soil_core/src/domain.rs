@@ -153,6 +153,17 @@ pub(crate) fn in_borders([low, high]: [f64; 2], x: f64) -> bool {
     low <= x && x < high
 }
 
+/// Borders along an axis of the rank at place `p`, of `n` ranks that share `[low, high)` evenly.
+pub(crate) fn even_borders(low: f64, high: f64, n: i32, p: i32) -> [f64; 2] {
+    let delta = (high - low) / n as f64;
+    let end = if p + 1 == n {
+        high
+    } else {
+        low + delta * (p + 1) as f64
+    };
+    [low + delta * p as f64, end]
+}
+
 /// Simulation box geometry, sub-domain bounds, tilt factors, and boundary types.
 pub struct Domain {
     /// Global lower box corner `[x, y, z]`.
@@ -319,13 +330,8 @@ pub fn decompose_domain(config: &DomainConfig, comm: &dyn CommBackend) -> Domain
     for d in 0..3 {
         let n = proc_decomp[d];
         let p = proc_pos[d];
-        let delta = size[d] / n as f64;
-        sub_domain_low[d] = boundaries_low[d] + delta * p as f64;
-        sub_domain_high[d] = if p + 1 == n {
-            boundaries_high[d]
-        } else {
-            boundaries_low[d] + delta * (p + 1) as f64
-        };
+        [sub_domain_low[d], sub_domain_high[d]] =
+            even_borders(boundaries_low[d], boundaries_high[d], n, p);
         sub_length[d] = sub_domain_high[d] - sub_domain_low[d];
         sub_lamda_low[d] = p as f64 / n as f64;
         sub_lamda_high[d] = if p + 1 == n {
@@ -1099,7 +1105,7 @@ fn pbc_triclinic(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::SingleProcessComm;
 
@@ -1831,7 +1837,12 @@ mod tests {
     }
 
     /// Domains of all ranks of a grid, with borders that are not round numbers.
-    fn grid_domains(grid: [i32; 3], low: [f64; 3], high: [f64; 3], tilt: [f64; 3]) -> Vec<Domain> {
+    pub(crate) fn grid_domains(
+        grid: [i32; 3],
+        low: [f64; 3],
+        high: [f64; 3],
+        tilt: [f64; 3],
+    ) -> Vec<Domain> {
         let config = DomainConfig {
             x_low: low[0],
             x_high: high[0],

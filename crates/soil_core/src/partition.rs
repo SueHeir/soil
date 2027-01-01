@@ -1,6 +1,9 @@
 //! Read-only ownership queries for Cartesian particle decompositions.
 
-/// Global directory mapping a point to its SOIL role-rank owner.
+use crate::domain::{even_borders, in_borders};
+
+/// Global directory mapping a point to its SOIL role-rank owner, for a straight box whose ranks are
+/// equally wide, as without load balancing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParticlePartitionDirectory {
     bounds_low: [f64; 3],
@@ -33,19 +36,25 @@ impl ParticlePartitionDirectory {
 
     /// Return the role-local rank owning `point`, or `None` if outside the domain or non-finite.
     ///
-    /// Internal boundaries are half-open; the global upper boundary belongs to the final partition.
+    /// The owner is the rank whose [`Domain::owns`](crate::Domain::owns) holds: borders belong to the
+    /// upper rank, and a point at an upper face of the box has no owner until it is wrapped.
     pub fn owner_rank(&self, point: [f64; 3]) -> Option<i32> {
         let mut cell = [0_i32; 3];
         for axis in 0..3 {
-            let coord = point[axis];
-            if !coord.is_finite() || coord < self.bounds_low[axis] || coord > self.bounds_high[axis]
-            {
+            let (low, high, n) = (
+                self.bounds_low[axis],
+                self.bounds_high[axis],
+                self.decomposition[axis],
+            );
+            let x = point[axis];
+            if !in_borders([low, high], x) {
                 return None;
             }
-            let fraction =
-                (coord - self.bounds_low[axis]) / (self.bounds_high[axis] - self.bounds_low[axis]);
-            cell[axis] = ((fraction * self.decomposition[axis] as f64).floor() as i32)
-                .min(self.decomposition[axis] - 1);
+            // Rounding can put the estimate next to the owner.
+            let near = ((x - low) / (high - low) * n as f64) as i32;
+            cell[axis] = (near - 1..=near + 1)
+                .filter(|p| (0..n).contains(p))
+                .find(|&p| in_borders(even_borders(low, high, n, p), x))?;
         }
         Some((cell[0] * self.decomposition[1] + cell[1]) * self.decomposition[2] + cell[2])
     }
@@ -66,7 +75,8 @@ mod tests {
         assert_eq!(directory.owner_rank([0.1, 0.1, 0.1]), Some(0));
         assert_eq!(directory.owner_rank([0.1, 0.6, 0.6]), Some(3));
         assert_eq!(directory.owner_rank([0.6, 0.1, 0.6]), Some(5));
-        assert_eq!(directory.owner_rank([1.0, 1.0, 1.0]), Some(7));
+        assert_eq!(directory.owner_rank([0.9, 0.9, 0.9]), Some(7));
+        assert_eq!(directory.owner_rank([1.0, 0.5, 0.5]), None);
         assert_eq!(directory.owner_rank([1.01, 0.5, 0.5]), None);
     }
 
@@ -101,5 +111,36 @@ mod tests {
         assert_eq!(directory.owner_rank([0.5, 0.5, f64::NAN]), None);
         assert_eq!(directory.owner_rank([f64::INFINITY, 0.5, 0.5]), None);
         assert_eq!(directory.owner_rank([0.5, f64::NEG_INFINITY, 0.5]), None);
+    }
+
+    /// The owner is the rank that [`Domain::owns`] the point, at every border and close to it.
+    #[test]
+    #[cfg_attr(miri, ignore = "many cases; too slow under Miri")]
+    fn owner_rank_agrees_with_the_domain_at_exact_borders() {
+        for (low, high) in [
+            ([0.0; 3], [1.0; 3]),
+            ([-0.3, 0.7, 0.1], [0.6, 1.9, 0.41]),
+            ([0.3, -1e3, 1e5], [0.82, -999.0, 1e5 + 0.7]),
+        ] {
+            for grid in [[1, 1, 1], [3, 1, 1], [2, 3, 1], [7, 2, 4], [49, 1, 3]] {
+                let directory = ParticlePartitionDirectory::new(low, high, grid).unwrap();
+                let domains = crate::domain::tests::grid_domains(grid, low, high, [0.0; 3]);
+                let middle = [0, 1, 2].map(|d| 0.5 * (low[d] + high[d]));
+                for axis in 0..3 {
+                    for domain in &domains {
+                        for border in [domain.sub_domain_low[axis], domain.sub_domain_high[axis]] {
+                            let (below, above) = (border.next_down(), border.next_up());
+                            for x in [below.next_down(), below, border, above, above.next_up()] {
+                                let mut point = middle;
+                                point[axis] = x;
+                                let owner = domains.iter().position(|domain| domain.owns(point));
+                                let found = directory.owner_rank(point).map(|rank| rank as usize);
+                                assert_eq!(found, owner, "{grid:?} {point:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

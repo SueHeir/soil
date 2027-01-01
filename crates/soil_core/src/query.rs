@@ -3,7 +3,6 @@
 use std::{
     any::{Any, TypeId},
     cell::{Ref, RefCell, RefMut},
-    collections::HashMap,
     marker::PhantomData,
 };
 
@@ -187,10 +186,10 @@ impl<Q: ParticleQuery> SystemParam for ParticlesWith<'_, Q> {
     fn retrieve<'a>(
         resources: &'a [RefCell<Box<dyn Any>>],
         index: usize,
-        locals: *mut HashMap<TypeId, Box<dyn Any>>,
+        local: &'a RefCell<Option<Box<dyn Any>>>,
     ) -> Self::Item<'a> {
         ParticlesWith {
-            registry: Res::<AtomDataRegistry>::retrieve(resources, index, locals),
+            registry: Res::<AtomDataRegistry>::retrieve(resources, index, local),
             marker: PhantomData,
         }
     }
@@ -240,6 +239,7 @@ impl<Q: ParticleQuery> SystemParam for ParticlesWith<'_, Q> {
 mod tests {
     use std::{
         any::Any,
+        collections::HashMap,
         panic::{catch_unwind, AssertUnwindSafe},
     };
 

@@ -210,12 +210,12 @@ fn reading_a_skipped_list_panics_with_the_remedy() {
     }
 }
 
-fn an_app_set_up_without_the_choice_keeps_the_list() {
+fn prepare_leaves_the_list_out_like_try_prepare() {
     let mut app = app("every = 1", bins_only);
     app.prepare();
     app.run();
     let neighbor = app.get_resource_ref::<Neighbor>().unwrap();
-    assert!(neighbor.has_pair_list() && neighbor.pairs(ATOMS).next().is_some());
+    assert!(!neighbor.has_pair_list());
 }
 
 fn skipping_without_a_neighbor_plugin_is_reported() {
@@ -235,6 +235,6 @@ fn skip_pair_list() {
     skipping_the_list_leaves_every_step_otherwise_identical();
     a_plugin_that_requires_the_list_gets_it_in_any_order();
     reading_a_skipped_list_panics_with_the_remedy();
-    an_app_set_up_without_the_choice_keeps_the_list();
+    prepare_leaves_the_list_out_like_try_prepare();
     skipping_without_a_neighbor_plugin_is_reported();
 }

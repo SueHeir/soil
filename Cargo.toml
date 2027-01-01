@@ -18,11 +18,11 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/SueHeir/soil"
 
 [workspace.dependencies]
-grass_app = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e", version = "0.1.2" }
-grass_derive = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e", version = "0.1.2" }
-grass_io = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e", version = "0.1.2" }
-grass_mpi = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e", version = "0.1.2", default-features = false }
-grass_scheduler = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e", version = "0.1.2" }
+grass_app = { git = "https://github.com/SueHeir/grass.git", rev = "ecd8dac41dda228f98b0930ad24347c30cf6a7d5", version = "0.1.2" }
+grass_derive = { git = "https://github.com/SueHeir/grass.git", rev = "ecd8dac41dda228f98b0930ad24347c30cf6a7d5", version = "0.1.2" }
+grass_io = { git = "https://github.com/SueHeir/grass.git", rev = "ecd8dac41dda228f98b0930ad24347c30cf6a7d5", version = "0.1.2" }
+grass_mpi = { git = "https://github.com/SueHeir/grass.git", rev = "ecd8dac41dda228f98b0930ad24347c30cf6a7d5", version = "0.1.2", default-features = false }
+grass_scheduler = { git = "https://github.com/SueHeir/grass.git", rev = "ecd8dac41dda228f98b0930ad24347c30cf6a7d5", version = "0.1.2" }
 bincode = "1"
 proc-macro2 = "1"
 quote = "1"

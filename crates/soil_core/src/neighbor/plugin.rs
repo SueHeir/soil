@@ -104,8 +104,7 @@ distance_kernel = "scalar""#,
 ///
 /// Rebuilds still wrap, migrate, sort, exchange ghosts and fill the bins exactly as before. The
 /// list is built after all if any plugin of the app declares `"neighbor_list"` in
-/// [`Plugin::requires`]; reading it otherwise panics. The choice is made by [`App::start`] and
-/// [`App::try_prepare`]. An app set up with [`App::prepare`] keeps the list.
+/// [`Plugin::requires`]; reading it otherwise panics.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SkipPairListPlugin;
 

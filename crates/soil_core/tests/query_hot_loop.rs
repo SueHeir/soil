@@ -2,9 +2,8 @@
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    any::{Any, TypeId},
+    any::Any,
     cell::{Cell, RefCell},
-    collections::HashMap,
 };
 
 use grass_scheduler::SystemParam;
@@ -60,14 +59,13 @@ fn particles_with_hot_loop_allocates_nothing() {
         .register_for_atoms(Velocity { values: vec![2.0] }, &atoms)
         .unwrap();
     let resources = vec![RefCell::new(Box::new(registry) as Box<dyn Any>)];
+    let local: RefCell<Option<Box<dyn Any>>> = RefCell::new(None);
     let index = 0;
     let query = || {
         // `with` creates only RefCell-backed SoA views; it neither copies nor
         // allocates extension columns.
         let views = <ParticlesWith<'_, (Write<Position>, Read<Velocity>)> as SystemParam>::retrieve(
-            &resources,
-            index,
-            std::ptr::null_mut::<HashMap<TypeId, Box<dyn Any>>>(),
+            &resources, index, &local,
         );
         views.with(|(mut position, velocity)| position.values[0] += velocity.values[0]);
     };

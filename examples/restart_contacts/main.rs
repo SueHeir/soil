@@ -103,9 +103,7 @@ read = {read}
             for tag in 0..if insert { ATOMS } else { 0 } {
                 let pos: [f64; 3] = std::array::from_fn(|_| rng.random_range(0.0..BOX));
                 let vel = std::array::from_fn(|_| rng.random_range(-2.0..2.0));
-                if (0..3).any(|d| {
-                    pos[d] < domain.sub_domain_low[d] || pos[d] >= domain.sub_domain_high[d]
-                }) {
+                if !domain.owns(pos) {
                     continue;
                 }
                 ParticleStore::new(&mut atoms, &registry)

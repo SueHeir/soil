@@ -204,10 +204,7 @@ dynamic = false
     app.add_setup_system(
         (move |mut atoms: ResMut<Atom>, registry: Res<AtomDataRegistry>, domain: Res<Domain>| {
             for (tag, p) in particles(&case).into_iter().enumerate() {
-                let owned = (0..3).all(|d| {
-                    p.pos[d] >= domain.sub_domain_low[d] && p.pos[d] < domain.sub_domain_high[d]
-                });
-                if !owned {
+                if !domain.owns(p.pos) {
                     continue;
                 }
                 ParticleStore::new(&mut atoms, &registry)

@@ -120,9 +120,7 @@ read = {read}
             // A restarted run takes its atoms from the checkpoint only.
             for tag in 0..if read { 0 } else { ATOMS } {
                 let pos = start_position(layout, tag);
-                if (0..3).any(|d| {
-                    pos[d] < domain.sub_domain_low[d] || pos[d] >= domain.sub_domain_high[d]
-                }) {
+                if !domain.owns(pos) {
                     continue;
                 }
                 ParticleStore::new(&mut atoms, &registry)

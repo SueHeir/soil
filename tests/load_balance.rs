@@ -115,10 +115,7 @@ fn child() {
                 let part = |factor: f64| (tag as f64 + 0.5) * factor % 1.0;
                 let pos = [start + width * part(0.7549), part(0.5698), part(0.3141)];
                 let pos = pos.map(|x| x * SIZE);
-                let here = |d: usize| {
-                    domain.sub_domain_low[d] <= pos[d] && pos[d] < domain.sub_domain_high[d]
-                };
-                if !(0..3).all(here) {
+                if !domain.owns(pos) {
                     continue;
                 }
                 ParticleStore::new(&mut atoms, &registry)

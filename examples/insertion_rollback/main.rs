@@ -135,9 +135,7 @@ fn build(decomp: [i32; 3], failing: Option<i32>) -> App {
             for tag in 0..ATOMS {
                 let pos = [0.754877666, 0.569840291, 0.362437105]
                     .map(|g: f64| BOX * ((g * (tag + 1) as f64) % 1.0));
-                if (0..3).any(|d| {
-                    pos[d] < domain.sub_domain_low[d] || pos[d] >= domain.sub_domain_high[d]
-                }) {
+                if !domain.owns(pos) {
                     continue;
                 }
                 if failing == Some(comm.rank()) && atoms.len() == 20 {

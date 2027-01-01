@@ -105,9 +105,7 @@ steps = {STEPS}
             for tag in 0..64u32 {
                 let cell = [tag % 4, tag / 4 % 4, tag / 16];
                 let pos = cell.map(|c| 2.0 * f64::from(c) + 1.0);
-                if (0..3).any(|d| {
-                    pos[d] < domain.sub_domain_low[d] || pos[d] >= domain.sub_domain_high[d]
-                }) {
+                if !domain.owns(pos) {
                     continue;
                 }
                 ParticleStore::new(&mut atoms, &registry)

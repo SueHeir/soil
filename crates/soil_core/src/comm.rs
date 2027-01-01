@@ -1624,7 +1624,7 @@ fn classify(coord: f64, sub_lo: f64, sub_hi: f64, box_size: f64, periodic: bool)
         return 0;
     }
     // On two ranks the opposite face can round past half a box at an owned border.
-    if sub_lo <= coord && coord < sub_hi {
+    if crate::domain::in_borders([sub_lo, sub_hi], coord) {
         return 0;
     }
 
@@ -1782,36 +1782,13 @@ pub fn exchange(
     buffers.border_recv_buff = recv_buff;
 
     // Fail hard if single-hop migration left any local atom outside this rank's sub-domain.
-    let mut lost = 0usize;
-    for i in 0..atoms.nlocal as usize {
-        let lam = if domain.triclinic {
-            let pr = atoms.pos[i];
-            Some(domain.x2lamda([to_f64(pr[0]), to_f64(pr[1]), to_f64(pr[2])]))
-        } else {
-            None
-        };
-        for dim in 0..3usize {
-            if decomp[dim] == 1 {
-                continue;
-            }
-            let (coord, lo, hi) = match lam {
-                Some(l) => (
-                    l[dim],
-                    domain.sub_lamda_low[dim],
-                    domain.sub_lamda_high[dim],
-                ),
-                None => (
-                    to_f64(atoms.pos[i][dim]),
-                    domain.sub_domain_low[dim],
-                    domain.sub_domain_high[dim],
-                ),
-            };
-            if coord < lo || coord >= hi {
-                lost += 1;
-                break;
-            }
-        }
-    }
+    let lost = atoms.pos[..atoms.nlocal as usize]
+        .iter()
+        .filter(|pos| {
+            let owned = domain.owns_along(pos.map(to_f64));
+            (0..3).any(|dim| decomp[dim] > 1 && !owned[dim])
+        })
+        .count();
     if lost > 0 {
         panic!(
             "SOIL exchange left {lost} local atom(s) outside rank {}'s subdomain after one migration pass",

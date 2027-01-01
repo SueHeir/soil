@@ -146,6 +146,13 @@ impl fmt::Display for DomainValidationError {
 
 impl std::error::Error for DomainValidationError {}
 
+/// Whether a rank with the borders `[low, high)` along an axis owns the coordinate `x`: the one rule
+/// for ownership, so that every coordinate in the box has exactly one owner.
+#[inline]
+pub(crate) fn in_borders([low, high]: [f64; 2], x: f64) -> bool {
+    low <= x && x < high
+}
+
 /// Simulation box geometry, sub-domain bounds, tilt factors, and boundary types.
 pub struct Domain {
     /// Global lower box corner `[x, y, z]`.
@@ -239,6 +246,32 @@ impl Domain {
             self.is_periodic(1),
             self.is_periodic(2),
         ]
+    }
+
+    /// Whether this rank owns the position `pos`.
+    ///
+    /// A rank owns a position if it lies in its half-open subdomain, `low <= x < high` on every
+    /// axis, in fractional coordinates for a tilted box. Every position in the box has exactly one
+    /// owner. After an [`exchange`](crate::exchange), every particle is on the rank that owns its
+    /// stored position. Positions outside the box, also those at its upper faces, have no owner
+    /// until they are wrapped.
+    ///
+    /// In single and mixed precision, rounding can move a position across a border when it is
+    /// stored, so pass the stored value to find the owner of a stored particle.
+    #[inline]
+    pub fn owns(&self, pos: [f64; 3]) -> bool {
+        self.owns_along(pos) == [true; 3]
+    }
+
+    /// The same as [`owns`](Self::owns), separately for each axis.
+    #[inline]
+    pub fn owns_along(&self, pos: [f64; 3]) -> [bool; 3] {
+        let (x, low, high) = if self.triclinic {
+            (self.x2lamda(pos), self.sub_lamda_low, self.sub_lamda_high)
+        } else {
+            (pos, self.sub_domain_low, self.sub_domain_high)
+        };
+        std::array::from_fn(|d| in_borders([low[d], high[d]], x[d]))
     }
 
     /// Convert a real-space point to fractional (lamda) coordinates in `[0, 1)^3`.
@@ -446,7 +479,7 @@ fn limited_planes(
                 let here = [new[rank], new[rank + 1]];
                 let way = crate::comm::direction(x, here, size, periodic, px);
                 let to = (rank as i32 + way).rem_euclid(px as i32) as usize;
-                new[to] <= x && x < new[to + 1]
+                in_borders([new[to], new[to + 1]], x)
             })
         })
     };
@@ -1712,6 +1745,90 @@ mod tests {
         rebalance_x(&atoms, &mut domain, &comm, 0);
         assert!(domain.bounds_changed);
         assert_eq!(domain.sub_domain_low[0], 0.0);
+    }
+
+    /// Domains of all ranks of a grid, with borders that are not round numbers.
+    fn grid_domains(grid: [i32; 3], low: [f64; 3], high: [f64; 3], tilt: [f64; 3]) -> Vec<Domain> {
+        let config = DomainConfig {
+            x_low: low[0],
+            x_high: high[0],
+            y_low: low[1],
+            y_high: high[1],
+            z_low: low[2],
+            z_high: high[2],
+            ..Default::default()
+        };
+        let mut domains = Vec::new();
+        for x in 0..grid[0] {
+            for y in 0..grid[1] {
+                for z in 0..grid[2] {
+                    let mut domain = decompose_domain(&config, &make_comm(grid, [x, y, z]));
+                    domain.triclinic = tilt != [0.0; 3];
+                    domain.tilt = tilt;
+                    domains.push(domain);
+                }
+            }
+        }
+        domains
+    }
+
+    #[test]
+    fn a_border_belongs_to_the_upper_rank_and_the_upper_face_to_none() {
+        let domains = grid_domains([3, 1, 1], [0.1; 3], [0.8; 3], [0.0; 3]);
+        let owners = |x: f64, y: f64| {
+            let owns = |domain: &&Domain| domain.owns([x, y, 0.5]);
+            domains.iter().filter(owns).count()
+        };
+        for (lower, upper) in domains.iter().zip(&domains[1..]) {
+            let border = upper.sub_domain_low[0];
+            assert!(upper.owns([border, 0.1, 0.1]) && !lower.owns([border, 0.1, 0.1]));
+            let below = border.next_down();
+            assert!(lower.owns([below, 0.1, 0.1]) && !upper.owns([below, 0.1, 0.1]));
+        }
+        assert!(domains[0].owns([0.1; 3]));
+        assert!(domains[2].owns([0.8_f64.next_down(); 3]));
+        for outside in [0.1_f64.next_down(), 0.8, 0.9, f64::INFINITY, f64::NAN] {
+            assert_eq!(
+                (owners(outside, 0.5), owners(0.5, outside)),
+                (0, 0),
+                "{outside}"
+            );
+        }
+        assert_eq!(domains[0].owns_along([0.8, 0.5, 0.8]), [false, true, false]);
+    }
+
+    /// Stored positions next to borders and faces, in straight and tilted boxes.
+    #[test]
+    fn every_wrapped_position_has_exactly_one_owner() {
+        let (low, high) = ([-0.3, 0.7, 0.0], [0.6, 1.9, 1.0]);
+        for tilt in [[0.0; 3], [0.3, -0.1, 0.2]] {
+            for grid in [[1, 1, 1], [3, 1, 1], [2, 3, 1], [1, 2, 4]] {
+                let domains = grid_domains(grid, low, high, tilt);
+                let steps = [-1e-3, -1e-7, -1e-17, 0.0, 1e-17, 1e-7, 1e-3];
+                let ends = |n: i32| {
+                    let ends = (0..=n).map(move |k| f64::from(k) / f64::from(n));
+                    ends.flat_map(move |end| steps.map(|step| end + step))
+                };
+                for x in ends(grid[0]) {
+                    for y in ends(grid[1]) {
+                        for z in ends(grid[2]) {
+                            let start = domains[0].lamda2x([x, y, z]).map(|x| x as Real);
+                            let mut atoms = Atom::new();
+                            atoms.push_test_atom(0, start.map(f64::from), 0.1, 1.0);
+                            atoms.nlocal = 1;
+                            let registry = AtomDataRegistry::new();
+                            let mut state = CurrentState(CommState::FullRebuild);
+                            let bad =
+                                wrap_or_remove(&mut atoms, &domains[0], &registry, &mut state);
+                            assert_eq!((bad, atoms.nlocal), (None, 1));
+                            let pos = atoms.pos[0].map(to_f64);
+                            let owners = domains.iter().filter(|domain| domain.owns(pos));
+                            assert_eq!(owners.count(), 1, "{grid:?} {tilt:?} {start:?} {pos:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Every particle must reach its new owner with one hop, whatever the borders were and should be.

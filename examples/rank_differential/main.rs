@@ -28,13 +28,15 @@ enum Radii {
     Segregated,
 }
 
+const BALANCE_EVERY: usize = 9;
+
 /// What triggers neighbor rebuilds besides displacement.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Trigger {
     Displacement,
     /// `sort_every = 7`.
     ForcedSort,
-    /// Rebalance every 9 steps, starting from a density gradient along x.
+    /// Rebalance every [`BALANCE_EVERY`] steps, starting from a density gradient along x.
     LoadBalance,
 }
 
@@ -161,6 +163,16 @@ region = {{ type = "block", min = [2, 0, 0], max = [7, 12, 12] }}
 dynamic = false
 "#
     )));
+    if case.trigger == Trigger::LoadBalance && serial && boundary == "fixed" {
+        // The same for the rebuilds after the borders have moved.
+        app.add_update_system(
+            |mut domain: ResMut<Domain>, mut step: Local<usize>| {
+                *step += 1;
+                domain.bounds_changed |= step.is_multiple_of(BALANCE_EVERY);
+            },
+            ParticleSimScheduleSet::PostInitialIntegration,
+        );
+    }
     app.add_plugins(AtomPlugin)
         .add_plugins(DomainPlugin)
         .add_plugins(NeighborPlugin)
@@ -170,7 +182,7 @@ dynamic = false
         .add_plugins(VelocityVerletPlugin::new());
     if case.trigger == Trigger::LoadBalance && !serial {
         app.add_plugins(LoadBalancePlugin {
-            every: 9,
+            every: BALANCE_EVERY,
             nbins: 48,
         });
     }
@@ -496,8 +508,8 @@ fn main() -> ExitCode {
                             Trigger::ForcedSort,
                             Trigger::LoadBalance,
                         ] {
-                            // `exchange` misroutes atoms if a periodic sub-domain exceeds half the box.
-                            if trigger == Trigger::LoadBalance && decomp[0] < 4 {
+                            // Only the borders along x are moved.
+                            if trigger == Trigger::LoadBalance && decomp[0] < 2 {
                                 continue;
                             }
                             for displacement in [0.0, 0.35 * width] {

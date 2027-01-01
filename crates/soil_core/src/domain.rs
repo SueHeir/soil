@@ -375,7 +375,132 @@ pub fn balanced_planes(hist: &[f64], lo: f64, hi: f64, px: usize) -> Vec<f64> {
     planes
 }
 
+/// Moves the borders `old` towards `target`, but only so far that one [`exchange`](crate::exchange)
+/// brings every particle to its new rank; the rest of the way is left to the next calls.
+///
+/// A particle can only go to the next rank. `extents` are the lowest and highest particle of each
+/// rank, which may already be beyond its borders and, on a periodic axis, beyond the box. No rank
+/// gets narrower than `width`.
+fn limited_planes(
+    old: &[f64],
+    target: &[f64],
+    extents: &[Option<[f64; 2]>],
+    width: f64,
+    periodic: bool,
+) -> Vec<f64> {
+    let px = extents.len();
+    let (lo, hi) = (old[0], old[px]);
+    let size = hi - lo;
+    // Every rank must stay within its old neighbors: border `k` above all of rank `k - 2` and not
+    // above any of rank `k + 1`. Beyond the ends of the box lie the images of the ranks there.
+    // Two ranks are neighbors on both sides.
+    let extent = |rank: usize, image: f64| {
+        let counts = px > 2 && (image == 0.0 || periodic);
+        extents[rank]
+            .filter(|_| counts)
+            .map(|ends| ends.map(|x| x + image))
+    };
+    // Rounding must not put a border on the wrong side of a particle.
+    let margin = 1.0e-9 * size;
+    let mut low = vec![lo; px + 1];
+    let mut high = vec![hi; px + 1];
+    for k in 1..px {
+        let below = if k > 1 {
+            extent(k - 2, 0.0)
+        } else {
+            extent(px - 1, -size)
+        };
+        low[k] = (low[k - 1] + width).max(below.map_or(lo, |[_, x]| x + margin));
+    }
+    for k in (1..px).rev() {
+        let above = if k + 1 < px {
+            extent(k + 1, 0.0)
+        } else {
+            extent(0, size)
+        };
+        high[k] = (high[k + 1] - width).min(above.map_or(hi, |[x, _]| x));
+    }
+    if (1..px).any(|k| low[k] > high[k]) {
+        return old.to_vec();
+    }
+    let mut best = old.to_vec();
+    for k in 1..px {
+        best[k] = target[k].clamp(low[k], high[k]).max(best[k - 1] + width);
+    }
+    for k in (1..px).rev() {
+        best[k] = best[k].min(best[k + 1] - width);
+    }
+    if px == 2 {
+        return best;
+    }
+
+    // On a periodic axis, a particle that has to go far can also be sent the other way round.
+    let arrives = |new: &[f64]| {
+        extents.iter().enumerate().all(|(rank, ends)| {
+            ends.iter().flatten().all(|&x| {
+                let x = if periodic {
+                    lo + (x - lo).rem_euclid(size)
+                } else {
+                    x
+                };
+                let here = [new[rank], new[rank + 1]];
+                let way = crate::comm::direction(x, here, size, periodic, px);
+                let to = (rank as i32 + way).rem_euclid(px as i32) as usize;
+                new[to] <= x && x < new[to + 1]
+            })
+        })
+    };
+    let mut part = 1.0;
+    for _ in 0..16 {
+        let between = |(old, best): (&f64, &f64)| old + part * (best - old);
+        let new: Vec<f64> = old.iter().zip(&best).map(between).collect();
+        if arrives(&new) {
+            return new;
+        }
+        part *= 0.5;
+    }
+    old.to_vec()
+}
+
+/// Borders of this rank along x; in a tilted box those at the height of its origin.
+fn x_borders(domain: &Domain) -> [f64; 2] {
+    if domain.triclinic {
+        [domain.sub_lamda_low[0], domain.sub_lamda_high[0]]
+            .map(|lamda| domain.boundaries_low[0] + domain.size[0] * lamda)
+    } else {
+        [domain.sub_domain_low[0], domain.sub_domain_high[0]]
+    }
+}
+
+/// Lowest and highest local particle along x, as the periodic image next to this rank.
+fn x_extent(atoms: &Atom, domain: &Domain) -> [f64; 2] {
+    let [sub_low, sub_high] = x_borders(domain);
+    let (low, high, size) = (
+        domain.boundaries_low[0],
+        domain.boundaries_high[0],
+        domain.size[0],
+    );
+    let mut extent = [f64::INFINITY, f64::NEG_INFINITY];
+    for pos in &atoms.pos[..atoms.nlocal as usize] {
+        let mut x = if domain.triclinic {
+            low + size * domain.x2lamda(pos.map(to_f64))[0]
+        } else {
+            to_f64(pos[0])
+        };
+        if domain.is_periodic(0) {
+            let middle = 0.5 * (sub_low + sub_high);
+            x -= size * ((x - middle) / size).round();
+        } else if !(low..high).contains(&x) {
+            continue; // It will be removed.
+        }
+        extent = [extent[0].min(x), extent[1].max(x)];
+    }
+    extent
+}
+
 /// Rebalance x-axis sub-domain bounds by global particle count and set `bounds_changed`.
+///
+/// With three or more ranks along x, large moves of the borders take several calls.
 pub fn rebalance_x(atoms: &Atom, domain: &mut Domain, comm: &dyn CommBackend, nbins: usize) {
     let px = comm.processor_decomposition()[0] as usize;
     let lo = domain.boundaries_low[0];
@@ -395,13 +520,33 @@ pub fn rebalance_x(atoms: &Atom, domain: &mut Domain, comm: &dyn CommBackend, nb
     for h in hist.iter_mut() {
         *h = comm.all_reduce_sum_f64(*h);
     }
-    let planes = balanced_planes(&hist, lo, hi, px);
+    let target = balanced_planes(&hist, lo, hi, px);
     let r = comm.processor_position()[0] as usize;
-    domain.sub_domain_low[0] = planes[r];
-    domain.sub_domain_high[0] = planes[r + 1];
-    domain.sub_length[0] = planes[r + 1] - planes[r];
-    domain.sub_lamda_low[0] = (planes[r] - lo) / domain.size[0];
-    domain.sub_lamda_high[0] = (planes[r + 1] - lo) / domain.size[0];
+    let [border, _] = x_borders(domain);
+    let [lowest, highest] = x_extent(atoms, domain);
+    // The smallest value on the ranks at place `k` along x.
+    let least =
+        |k: usize, value: f64| comm.all_reduce_min_f64(if k == r { value } else { f64::INFINITY });
+    let mut old: Vec<f64> = (0..px).map(|k| least(k, border)).collect();
+    old[0] = lo;
+    old.push(hi);
+    let extents: Vec<_> = (0..px)
+        .map(|k| [least(k, lowest), -least(k, -highest)])
+        .map(|ends| (ends[0] <= ends[1]).then_some(ends))
+        .collect();
+    // Ghosts need more hops, and the grid more bins, the narrower a rank is.
+    let width = (0.25 * domain.ghost_cutoff).min(0.5 * (hi - lo) / px as f64);
+    let planes = limited_planes(&old, &target, &extents, width, domain.is_periodic(0));
+    set_x_borders(domain, [planes[r], planes[r + 1]]);
+}
+
+fn set_x_borders(domain: &mut Domain, [low, high]: [f64; 2]) {
+    let start = domain.boundaries_low[0];
+    domain.sub_domain_low[0] = low;
+    domain.sub_domain_high[0] = high;
+    domain.sub_length[0] = high - low;
+    domain.sub_lamda_low[0] = (low - start) / domain.size[0];
+    domain.sub_lamda_high[0] = (high - start) / domain.size[0];
     domain.bounds_changed = true;
 }
 
@@ -983,6 +1128,11 @@ mod tests {
             .collect();
         let global_count = n as usize;
 
+        let mut hist = vec![0.0; nbins];
+        for pos in &atoms.pos[..n as usize] {
+            hist[((to_f64(pos[0]) - lo) / (hi - lo) * nbins as f64) as usize] += 1.0;
+        }
+        let planes = balanced_planes(&hist, lo, hi, px);
         let mut sub_lo = vec![0.0f64; px];
         let mut sub_hi = vec![0.0f64; px];
         for r in 0..px {
@@ -997,12 +1147,12 @@ mod tests {
                 ..Default::default()
             };
             let mut domain = decompose_domain(&config, &comm);
-            rebalance_x(&atoms, &mut domain, &comm, nbins);
+            set_x_borders(&mut domain, [planes[r], planes[r + 1]]);
             sub_lo[r] = domain.sub_domain_low[0];
             sub_hi[r] = domain.sub_domain_high[0];
             assert!(
                 domain.bounds_changed,
-                "rebalance_x must flag bounds_changed so the following Exchange re-migrates atoms",
+                "new borders must flag bounds_changed so the following Exchange re-migrates atoms",
             );
         }
 
@@ -1562,5 +1712,76 @@ mod tests {
         rebalance_x(&atoms, &mut domain, &comm, 0);
         assert!(domain.bounds_changed);
         assert_eq!(domain.sub_domain_low[0], 0.0);
+    }
+
+    /// Every particle must reach its new owner with one hop, whatever the borders were and should be.
+    #[test]
+    fn limited_planes_keep_every_particle_within_one_hop() {
+        let mut state = 7_u64;
+        let mut random = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f64 / (1_u64 << 31) as f64
+        };
+        let (lo, hi, width) = (-3.0, 7.0, 0.05);
+        let (mut moved, mut reached) = (0, 0);
+        for case in 0..20_000 {
+            let px = 2 + case % 7;
+            let periodic = case % 3 > 0;
+            let mut borders = |squeeze: f64| {
+                let start = random() * (1.0 - squeeze);
+                let mut planes: Vec<f64> =
+                    (0..px - 1).map(|_| start + squeeze * random()).collect();
+                planes.sort_by(f64::total_cmp);
+                let room = hi - lo - px as f64 * width;
+                let mut all = vec![lo];
+                all.extend((1..px).map(|k| lo + k as f64 * width + planes[k - 1] * room));
+                all.push(hi);
+                all
+            };
+            let (old, target) = (borders(1.0), borders([1.0, 0.1, 0.0][case % 3]));
+            // Some ranks are empty; the particles of others are slightly outside their borders.
+            let extents: Vec<Option<[f64; 2]>> = (0..px)
+                .map(|k| {
+                    let span = old[k + 1] - old[k];
+                    let inside = [random(), random()].map(|x| old[k] + x * span);
+                    let out = 0.4 * width * random();
+                    let ends = match (random() * 4.0) as u32 {
+                        0 => return None,
+                        1 => [old[k] - out, inside[0]],
+                        2 => [inside[1], old[k + 1] + out],
+                        _ => [inside[0].min(inside[1]), inside[0].max(inside[1])],
+                    };
+                    let kept = |x: f64| if periodic { x } else { x.clamp(lo, hi - 1e-9) };
+                    Some(ends.map(kept))
+                })
+                .collect();
+            let new = limited_planes(&old, &target, &extents, width, periodic);
+            assert_eq!((new[0], new[px]), (lo, hi));
+            for k in 0..px {
+                assert!(new[k + 1] - new[k] > 0.99 * width, "{case}: {new:?}");
+                for &x in extents[k].iter().flatten() {
+                    let x = if periodic {
+                        lo + (x - lo).rem_euclid(hi - lo)
+                    } else {
+                        x
+                    };
+                    let here = [new[k], new[k + 1]];
+                    let way = crate::comm::direction(x, here, hi - lo, periodic, px);
+                    let to = (k as i32 + way).rem_euclid(px as i32) as usize;
+                    assert!(
+                        new[to] <= x && x < new[to + 1],
+                        "{case}: {x} {old:?} {new:?}"
+                    );
+                }
+            }
+            moved += usize::from(new != old);
+            reached += usize::from(new.iter().zip(&target).all(|(a, b)| (a - b).abs() < 1e-6));
+        }
+        assert!(
+            moved > 15_000 && reached > 1_000,
+            "{moved} moved, {reached} reached"
+        );
     }
 }

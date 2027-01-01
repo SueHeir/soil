@@ -1598,8 +1598,7 @@ fn exchange_same_neighbor(
 
 /// The way on which [`exchange`] sends a particle along an axis with `ranks` ranks: to the lower
 /// (-1) or upper (1) neighbor of the rank that owns `[sub_lo, sub_hi)`, or 0 if it stays.
-#[cfg(feature = "mpi_backend")]
-fn direction(
+pub(crate) fn direction(
     coord: f64,
     [sub_lo, sub_hi]: [f64; 2],
     box_size: f64,
@@ -1619,7 +1618,6 @@ fn direction(
 ///
 /// On a periodic axis, this takes the nearest image of the lower border first, which is wrong beyond
 /// the upper border of a subdomain that is about half as long as the box; see [`nearer_face`].
-#[cfg(any(feature = "mpi_backend", test))]
 fn classify(coord: f64, sub_lo: f64, sub_hi: f64, box_size: f64, periodic: bool) -> i32 {
     // Sent on, a NaN would vanish at a fixed end or circle on a periodic axis.
     if coord.is_nan() {
@@ -1657,7 +1655,6 @@ fn classify(coord: f64, sub_lo: f64, sub_hi: f64, box_size: f64, periodic: bool)
 }
 
 /// The way to the nearer border of a subdomain, for a coordinate outside it on a periodic axis.
-#[cfg(feature = "mpi_backend")]
 fn nearer_face(coord: f64, sub_lo: f64, sub_hi: f64, box_size: f64) -> i32 {
     let below = coord < sub_lo;
     let distance = if below {

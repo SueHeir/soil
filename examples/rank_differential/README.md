@@ -18,8 +18,8 @@ pair must appear exactly once (twice in full lists). Positions and forces must
 agree within `1e-9`, and a static region group must keep its members while
 atoms change rank. The first serial pair set is checked against brute force.
 
-The serial run never rebalances, and it sorts only between fixed walls, where
-atoms leave the run on rebuild steps. The forced-sort and load-balance cases
+The serial run never rebalances. Between fixed walls, where atoms leave the run
+on rebuild steps, it sorts and rebuilds in the same steps as the other runs. The forced-sort and load-balance cases
 compare positions and forces every step, and check the pairs against brute force
 at every rebuild.
 

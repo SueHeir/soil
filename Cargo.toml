@@ -68,6 +68,10 @@ serde.workspace = true
 toml.workspace = true
 
 [[test]]
+name = "load_balance"
+required-features = ["mpi_backend"]
+
+[[test]]
 name = "removed_atoms"
 required-features = ["mpi_backend"]
 

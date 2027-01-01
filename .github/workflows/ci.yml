@@ -44,10 +44,10 @@ jobs:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: cargo test --workspace
 
-      - name: Particles at box and rank edges in single and mixed precision
+      - name: Rank edges and load balancing in single and mixed precision
         run: |
           for precision in single mixed; do
-            cargo test -p soil_core --no-default-features --features "mpi_backend precision-$precision" --test rank_edges
+            cargo test -p soil_core --no-default-features --features "mpi_backend precision-$precision" --test rank_edges --test load_balance_random
           done
 
       - name: Run tree_farfield_proof example

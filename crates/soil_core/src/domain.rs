@@ -7,8 +7,8 @@ use grass_scheduler::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Atom, AtomDataRegistry, CommBackend, CommResource, CommState, Config, ParticleSimScheduleSet,
-    Real, ScheduleSetupSet,
+    Atom, AtomDataRegistry, CommBackend, CommResource, CommState, Config, Neighbor,
+    ParticleSimScheduleSet, Real, ScheduleSetupSet,
 };
 use grass_scheduler::prelude::CurrentState;
 
@@ -413,12 +413,14 @@ pub fn balanced_planes(hist: &[f64], lo: f64, hi: f64, px: usize) -> Vec<f64> {
 ///
 /// A particle can only go to the next rank. `extents` are the lowest and highest particle of each
 /// rank, which may already be beyond its borders and, on a periodic axis, beyond the box. No rank
-/// gets narrower than `width`.
+/// gets narrower than `width`, and no border comes closer than `margin` to a particle that must stay
+/// on one side of it.
 fn limited_planes(
     old: &[f64],
     target: &[f64],
     extents: &[Option<[f64; 2]>],
     width: f64,
+    margin: f64,
     periodic: bool,
 ) -> Vec<f64> {
     let px = extents.len();
@@ -433,8 +435,6 @@ fn limited_planes(
             .filter(|_| counts)
             .map(|ends| ends.map(|x| x + image))
     };
-    // Rounding must not put a border on the wrong side of a particle.
-    let margin = 1.0e-9 * size;
     let mut low = vec![lo; px + 1];
     let mut high = vec![hi; px + 1];
     for k in 1..px {
@@ -451,7 +451,7 @@ fn limited_planes(
         } else {
             extent(0, size)
         };
-        high[k] = (high[k + 1] - width).min(above.map_or(hi, |[x, _]| x));
+        high[k] = (high[k + 1] - width).min(above.map_or(hi, |[x, _]| x - margin));
     }
     if (1..px).any(|k| low[k] > high[k]) {
         return old.to_vec();
@@ -470,12 +470,14 @@ fn limited_planes(
     // On a periodic axis, a particle that has to go far can also be sent the other way round.
     let arrives = |new: &[f64]| {
         extents.iter().enumerate().all(|(rank, ends)| {
-            ends.iter().flatten().all(|&x| {
+            let ends = ends.iter().flatten();
+            ends.flat_map(|x| [x - margin, x + margin]).all(|x| {
                 let x = if periodic {
                     lo + (x - lo).rem_euclid(size)
                 } else {
                     x
                 };
+                let x = x.clamp(lo, hi.next_down());
                 let here = [new[rank], new[rank + 1]];
                 let way = crate::comm::direction(x, here, size, periodic, px);
                 let to = (rank as i32 + way).rem_euclid(px as i32) as usize;
@@ -505,6 +507,52 @@ fn x_borders(domain: &Domain) -> [f64; 2] {
     }
 }
 
+/// Coordinate along x that decides which rank owns `pos`, in the units of [`x_borders`].
+fn along_x(domain: &Domain, pos: [Real; 3]) -> f64 {
+    if domain.triclinic {
+        domain.boundaries_low[0] + domain.size[0] * domain.x2lamda(pos.map(to_f64))[0]
+    } else {
+        to_f64(pos[0])
+    }
+}
+
+/// Bound on the change of [`along_x`] by rounding, until the exchange computes it again.
+///
+/// Wrapping a particle stores every coordinate again, rounded in proportion to its size, which can
+/// be far more than that of the box. In a tilted box, the errors of y and z also move the coordinate
+/// along x, by the tilt. That and the computation take fewer than 16 rounding steps.
+fn rounding_margin(domain: &Domain) -> f64 {
+    let [xy, xz, yz] = domain
+        .tilt
+        .map(|tilt| if domain.triclinic { tilt.abs() } else { 0.0 });
+    let largest = |d: usize| {
+        domain.boundaries_low[d]
+            .abs()
+            .max(domain.boundaries_high[d].abs())
+    };
+    let (x, y, z) = (largest(0) + xy + xz, largest(1) + yz, largest(2));
+    let [_, along_y, along_z] = x_per_shift(domain);
+    let steps = 16.0 * to_f64(Real::EPSILON) * (x + along_y.abs() * y + along_z.abs() * z);
+    steps.max(1.0e-9 * domain.size[0])
+}
+
+/// How far a particle moves along [`along_x`] per length of its motion in x, y and z.
+fn x_per_shift(domain: &Domain) -> [f64; 3] {
+    if !domain.triclinic {
+        return [1.0, 0.0, 0.0];
+    }
+    let [xy, xz, yz] = domain.tilt;
+    let [_, ly, lz] = domain.size;
+    [1.0, -xy / ly, (xy * yz / ly - xz) / lz]
+}
+
+/// Least width of a rank for the balancer with `ranks` ranks along x.
+///
+/// Ghosts need more hops, and the grid more bins, the narrower a rank is.
+fn least_width(domain: &Domain, ranks: usize) -> f64 {
+    (0.25 * domain.ghost_cutoff).min(0.5 * domain.size[0] / ranks as f64)
+}
+
 /// Lowest and highest local particle along x, as the periodic image next to this rank.
 fn x_extent(atoms: &Atom, domain: &Domain) -> [f64; 2] {
     let [sub_low, sub_high] = x_borders(domain);
@@ -515,11 +563,7 @@ fn x_extent(atoms: &Atom, domain: &Domain) -> [f64; 2] {
     );
     let mut extent = [f64::INFINITY, f64::NEG_INFINITY];
     for pos in &atoms.pos[..atoms.nlocal as usize] {
-        let mut x = if domain.triclinic {
-            low + size * domain.x2lamda(pos.map(to_f64))[0]
-        } else {
-            to_f64(pos[0])
-        };
+        let mut x = along_x(domain, *pos);
         if domain.is_periodic(0) {
             let middle = 0.5 * (sub_low + sub_high);
             x -= size * ((x - middle) / size).round();
@@ -545,7 +589,7 @@ pub fn rebalance_x(atoms: &Atom, domain: &mut Domain, comm: &dyn CommBackend, nb
     let w = (hi - lo) / nbins as f64;
     let mut hist = vec![0.0f64; nbins];
     for i in 0..atoms.nlocal as usize {
-        let b = ((to_f64(atoms.pos[i][0]) - lo) / w)
+        let b = ((along_x(domain, atoms.pos[i]) - lo) / w)
             .floor()
             .clamp(0.0, (nbins - 1) as f64) as usize;
         hist[b] += 1.0;
@@ -567,9 +611,15 @@ pub fn rebalance_x(atoms: &Atom, domain: &mut Domain, comm: &dyn CommBackend, nb
         .map(|k| [least(k, lowest), -least(k, -highest)])
         .map(|ends| (ends[0] <= ends[1]).then_some(ends))
         .collect();
-    // Ghosts need more hops, and the grid more bins, the narrower a rank is.
-    let width = (0.25 * domain.ghost_cutoff).min(0.5 * (hi - lo) / px as f64);
-    let planes = limited_planes(&old, &target, &extents, width, domain.is_periodic(0));
+    let (width, margin) = (least_width(domain, px), rounding_margin(domain));
+    let planes = limited_planes(
+        &old,
+        &target,
+        &extents,
+        width,
+        margin,
+        domain.is_periodic(0),
+    );
     set_x_borders(domain, [planes[r], planes[r + 1]]);
 }
 
@@ -581,6 +631,28 @@ fn set_x_borders(domain: &mut Domain, [low, high]: [f64; 2]) {
     domain.sub_lamda_low[0] = (low - start) / domain.size[0];
     domain.sub_lamda_high[0] = (high - start) / domain.size[0];
     domain.bounds_changed = true;
+}
+
+/// Stops all ranks if a particle could cross a whole rank between two rebuilds.
+///
+/// The displacement check lets a particle move by `(skin_fraction - 1)` times its cutoff radius.
+fn check_skin(atoms: &Atom, domain: &Domain, neighbor: &Neighbor, comm: &dyn CommBackend) {
+    let ranks = comm.processor_decomposition()[0] as usize;
+    if ranks < 3 {
+        return; // Every other rank is a neighbor.
+    }
+    let radii = atoms.cutoff_radius[..atoms.nlocal as usize].iter();
+    let radius = -comm.all_reduce_min_f64(-radii.map(|&r| to_f64(r)).fold(0.0, f64::max));
+    let along: f64 = x_per_shift(domain).iter().map(|x| x * x).sum();
+    let moved = (neighbor.skin_fraction - 1.0) * radius * along.sqrt();
+    let width = least_width(domain, ranks);
+    assert!(
+        moved <= width,
+        "load balancing may make a rank {width} wide along x, but with [neighbor] skin_fraction = {} \
+         a particle may move {moved} before the next rebuild and pass it; use a smaller \
+         skin_fraction or fewer ranks along x",
+        neighbor.skin_fraction
+    );
 }
 
 /// Cadence and histogram resolution for periodic dynamic load balancing.
@@ -599,16 +671,27 @@ fn load_balance_system(
     mut domain: ResMut<Domain>,
     comm: Res<CommResource>,
     cfg: Res<LoadBalanceConfig>,
+    neighbor: Option<Res<Neighbor>>,
     mut counter: ResMut<LoadBalanceCounter>,
 ) {
     counter.0 += 1;
-    if cfg.every == 0 || !counter.0.is_multiple_of(cfg.every) {
+    let due = cfg.every > 0 && counter.0.is_multiple_of(cfg.every);
+    if let Some(neighbor) = neighbor.filter(|_| due || (cfg.every > 0 && counter.0 == 1)) {
+        check_skin(&atoms, &domain, &neighbor, &**comm);
+    }
+    if !due {
         return;
     }
     rebalance_x(&atoms, &mut domain, &**comm, cfg.nbins);
 }
 
 /// Registers periodic 1D x-axis dynamic load balancing ahead of the rebuild decision.
+///
+/// A rank can become as narrow as a quarter of the ghost cutoff, or half an even share of the box if
+/// that is less. With three or more ranks along x, no particle may cross such a rank between two
+/// rebuilds. The run stops if `skin_fraction` allows that. It is not checked for particles that move
+/// more than half their cutoff radius in one step, or if `every` of `[neighbor]` is used without
+/// `check`.
 pub struct LoadBalancePlugin {
     /// Rebalance every `every` steps (`0` disables).
     pub every: usize,
@@ -1799,6 +1882,7 @@ mod tests {
 
     /// Stored positions next to borders and faces, in straight and tilted boxes.
     #[test]
+    #[cfg_attr(miri, ignore = "many cases; too slow under Miri")]
     fn every_wrapped_position_has_exactly_one_owner() {
         let (low, high) = ([-0.3, 0.7, 0.0], [0.6, 1.9, 1.0]);
         for tilt in [[0.0; 3], [0.3, -0.1, 0.2]] {
@@ -1833,6 +1917,7 @@ mod tests {
 
     /// Every particle must reach its new owner with one hop, whatever the borders were and should be.
     #[test]
+    #[cfg_attr(miri, ignore = "many cases; too slow under Miri")]
     fn limited_planes_keep_every_particle_within_one_hop() {
         let mut state = 7_u64;
         let mut random = || {
@@ -1841,7 +1926,7 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             (state >> 33) as f64 / (1_u64 << 31) as f64
         };
-        let (lo, hi, width) = (-3.0, 7.0, 0.05);
+        let (lo, hi, width, margin) = (-3.0, 7.0, 0.05, 1e-6);
         let (mut moved, mut reached) = (0, 0);
         for case in 0..20_000 {
             let px = 2 + case % 7;
@@ -1874,15 +1959,17 @@ mod tests {
                     Some(ends.map(kept))
                 })
                 .collect();
-            let new = limited_planes(&old, &target, &extents, width, periodic);
+            let new = limited_planes(&old, &target, &extents, width, margin, periodic);
             assert_eq!((new[0], new[px]), (lo, hi));
             for k in 0..px {
                 assert!(new[k + 1] - new[k] > 0.99 * width, "{case}: {new:?}");
-                for &x in extents[k].iter().flatten() {
+                // The exchange may see a particle on either side of where the balancer saw it.
+                let ends = extents[k].iter().flatten();
+                for x in ends.flat_map(|x| [x - 0.9 * margin, *x, x + 0.9 * margin]) {
                     let x = if periodic {
                         lo + (x - lo).rem_euclid(hi - lo)
                     } else {
-                        x
+                        x.clamp(lo, hi.next_down())
                     };
                     let here = [new[k], new[k + 1]];
                     let way = crate::comm::direction(x, here, hi - lo, periodic, px);

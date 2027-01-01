@@ -1673,7 +1673,8 @@ fn nearer_face(coord: f64, sub_lo: f64, sub_hi: f64, box_size: f64) -> i32 {
 #[cfg(feature = "mpi_backend")]
 /// Migrate local atoms that crossed a sub-domain boundary to their new owning rank.
 ///
-/// Panics if any atom remains outside this rank's sub-domain after one hop per dimension.
+/// Panics if any atom remains outside this rank's sub-domain after one hop per dimension, or has a
+/// NaN coordinate along a divided axis.
 pub fn exchange(
     comm: Res<CommResource>,
     topo: Res<CommTopology>,

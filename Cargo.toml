@@ -28,7 +28,8 @@ proc-macro2 = "1"
 quote = "1"
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Checkpoints must be read back bit for bit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 syn = { version = "2", features = ["full"] }
 toml = "0.8"
 
@@ -37,16 +38,19 @@ default = ["mpi_backend", "precision-double"]
 mpi_backend = ["soil_core/mpi_backend"]
 precision-double = [
   "soil_core/precision-double",
+  "soil_deform/precision-double",
   "soil_print/precision-double",
   "soil_verlet/precision-double",
 ]
 precision-mixed = [
   "soil_core/precision-mixed",
+  "soil_deform/precision-mixed",
   "soil_print/precision-mixed",
   "soil_verlet/precision-mixed",
 ]
 precision-single = [
   "soil_core/precision-single",
+  "soil_deform/precision-single",
   "soil_print/precision-single",
   "soil_verlet/precision-single",
 ]
@@ -55,6 +59,7 @@ precision-single = [
 grass_app.workspace = true
 grass_scheduler.workspace = true
 soil_core = { path = "crates/soil_core", version = "0.1.5", default-features = false }
+soil_deform = { path = "crates/soil_deform", version = "0.1.5", default-features = false }
 soil_derive = { path = "crates/soil_derive", version = "0.1.5" }
 soil_print = { path = "crates/soil_print", version = "0.1.5", default-features = false }
 soil_verlet = { path = "crates/soil_verlet", version = "0.1.5", default-features = false }

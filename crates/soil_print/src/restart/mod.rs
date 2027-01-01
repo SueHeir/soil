@@ -377,6 +377,17 @@ pub fn read_restart(
     ParticleStore::new(&mut atoms, &registry)
         .replace_from_restart_rows(natoms, dt, rows, &data.atom_data_buffers)
         .unwrap_or_else(|error| panic!("restart particle-store import failed: {error}"));
+    if let Some(image) = data.values.get(serialization::IMAGE) {
+        assert!(
+            image.len() == 3 * n,
+            "restart file '{filename}' holds {} image flags for {n} atoms",
+            image.len()
+        );
+        for (atom, image) in atoms.image.iter_mut().zip(image.as_chunks::<3>().0) {
+            *atom = image.map(|n| n as i32);
+        }
+    }
+    registry.set_loaded_values(data.values.clone());
     restore_static_groups(&data.static_groups, &atoms, &registry)
         .unwrap_or_else(|error| panic!("restart file '{filename}': {error}"));
 

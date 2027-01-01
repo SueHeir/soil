@@ -416,7 +416,7 @@ fn substrate_restart_in_memory_roundtrip_bit_identical() {
     miri,
     ignore = "requires host filesystem access disabled under Miri isolation"
 )]
-fn production_read_restart_constructs_complete_zero_image_rows() {
+fn production_read_restart_restores_every_image_row() {
     let (src, src_reg) = build_source();
     assert!(src.image.iter().any(|&image| image != [0; 3]));
     let step = 317usize;
@@ -458,7 +458,7 @@ fn production_read_restart_constructs_complete_zero_image_rows() {
     let n = src.nlocal() as usize;
     assert!(restored.validate_rows(), "all Atom core rows are aligned");
     assert!(registry.validate_rows(n), "extension rows are aligned");
-    assert_eq!(restored.image, vec![[0; 3]; n]);
+    assert_eq!(restored.image[..], src.image[..n]);
     assert_restart_fields_bit_identical(&src, &src_reg, &restored, &registry);
     assert_eq!(
         scheduler
@@ -790,7 +790,17 @@ fn bincode_reader_accepts_older_layouts_only_when_complete() {
     let (src, src_reg) = build_source();
     let mut data = RestartData::from_atoms(&src, &src_reg, 5, 3);
     let bytes = bincode::serialize(&data).unwrap();
-    assert_eq!(read_bincode(&bytes[..]).unwrap().ranks, 3);
+    let whole = read_bincode(&bytes[..]).unwrap();
+    assert_eq!((whole.ranks, &whole.values), (3, &data.values));
+    // Without the values, which every newer file has, it is an older layout or truncated.
+    let values = bincode::serialized_size(&data.values).unwrap() as usize;
+    for missing in 1..values {
+        let result = read_bincode(&bytes[..bytes.len() - missing]);
+        assert!(result.is_err(), "{missing} of {values} bytes missing");
+    }
+    let bytes = &bytes[..bytes.len() - values];
+    let older = read_bincode(bytes).unwrap();
+    assert!(older.ranks == 3 && older.values.is_empty());
     // Older layouts lack the number of ranks, and also the list, which is one u64 length if empty.
     let older = &bytes[..bytes.len() - 16];
     assert_eq!(read_bincode(&bytes[..bytes.len() - 8]).unwrap().ranks, 0);
@@ -804,9 +814,11 @@ fn bincode_reader_accepts_older_layouts_only_when_complete() {
         selection: String::new(),
         members: vec![true; src.nlocal() as usize + 8],
     }];
+    data.values.clear();
     let bytes = bincode::serialize(&data).unwrap();
+    let bytes = &bytes[..bytes.len() - 8];
     assert_eq!(
-        read_bincode(&bytes[..]).unwrap().static_groups,
+        read_bincode(bytes).unwrap().static_groups,
         data.static_groups
     );
     let without_ranks = read_bincode(&bytes[..bytes.len() - 8]).unwrap();
@@ -825,7 +837,7 @@ fn json_reader_accepts_a_checkpoint_without_the_newer_fields() {
     let (src, src_reg) = build_source();
     let data = RestartData::from_atoms(&src, &src_reg, 5, 3);
     let mut json = serde_json::to_value(&data).unwrap();
-    for field in ["static_groups", "ranks"] {
+    for field in ["static_groups", "ranks", "values"] {
         json.as_object_mut().unwrap().remove(field).unwrap();
     }
     let read_back: RestartData = serde_json::from_value(json).unwrap();

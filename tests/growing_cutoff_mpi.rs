@@ -40,7 +40,8 @@ steps = 2
         .add_plugins(CommunicationPlugin)
         .add_plugins(soil_core::RunPlugin);
     let comm = app.get_resource_ref::<CommResource>().unwrap();
-    println!("rank-test size={}", comm.size());
+    // A line break first: the output of another rank may have left its line open.
+    println!("\nrank-test size={}", comm.size());
     drop(comm);
     app.add_setup_system(
         (|mut atoms: ResMut<Atom>, registry: Res<AtomDataRegistry>, domain: Res<Domain>| {
@@ -80,12 +81,12 @@ steps = 2
     let neighbor = app.get_resource_ref::<Neighbor>().unwrap();
     let domain = app.get_resource_ref::<Domain>().unwrap();
     println!(
-        "cutoffs {} {} {}",
+        "\ncutoffs {} {} {}",
         neighbor.cached_max_cutoff, neighbor.ghost_cutoff, domain.ghost_cutoff
     );
     for (i, j) in neighbor.pairs(atoms.nlocal() as usize) {
         let (a, b) = (atoms.tag[i], atoms.tag[j]);
-        println!("pair {} {}", a.min(b), a.max(b));
+        println!("\npair {} {}", a.min(b), a.max(b));
     }
 }
 

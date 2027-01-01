@@ -5,10 +5,14 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use soil_core::{
-    static_group_records, Accum, Atom, AtomDataRegistry, LocalAtomRows, Real, StaticGroupRecord,
+    static_group_records, Accum, Atom, AtomDataRegistry, LocalAtomRows, Real, SavedValues,
+    StaticGroupRecord,
 };
 
 use super::RestartConfig;
+
+/// Name of the image flags in [`RestartData::values`].
+pub(crate) const IMAGE: &str = "image";
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RestartData {
@@ -56,6 +60,9 @@ pub(crate) struct RestartData {
     /// Number of ranks of the run that wrote the file; 0 in older checkpoints, which end before it.
     #[serde(default)]
     pub(crate) ranks: u64,
+    /// State that is not per atom, and [`IMAGE`]; empty only in older checkpoints, which end before it.
+    #[serde(default)]
+    pub(crate) values: SavedValues,
 }
 
 impl RestartData {
@@ -67,6 +74,8 @@ impl RestartData {
         ranks: i32,
     ) -> Self {
         let nlocal = atoms.nlocal() as usize;
+        let image = atoms.image[..nlocal].iter().flatten();
+        let image = image.map(|&n| f64::from(n)).collect();
         RestartData {
             natoms: atoms.natoms(),
             total_cycle: step,
@@ -127,6 +136,10 @@ impl RestartData {
             quaternion: Vec::new(),
             static_groups: static_group_records(atoms, registry),
             ranks: ranks as u64,
+            values: [(IMAGE.to_string(), image)]
+                .into_iter()
+                .chain(registry.saved_values())
+                .collect(),
         }
     }
 
@@ -199,15 +212,23 @@ pub(crate) fn read_restart_file(filename: &str, ext: &str) -> Result<RestartData
     }
 }
 
-/// Decodes a bincode checkpoint, reading missing `static_groups` and `ranks` fields as zeros.
+/// Decodes a bincode checkpoint, reading missing `static_groups`, `ranks` and `values` as zeros.
 pub(crate) fn read_bincode(reader: impl Read) -> Result<RestartData, String> {
-    // An empty list, which is its length, and a number take 8 bytes each.
-    let mut padding = [0; 16].as_slice();
+    // An empty list or map, which is its length, and a number take 8 bytes each.
+    let mut padding = [0; 24].as_slice();
     let data: RestartData =
         bincode::deserialize_from(reader.chain(&mut padding)).map_err(|error| error.to_string())?;
-    match padding.len() {
-        16 | 8 => Ok(data),
-        0 if data.static_groups.is_empty() => Ok(data),
-        _ => Err("the file is truncated".to_string()),
+    let complete = match padding.len() {
+        24 => true,
+        _ if !data.values.is_empty() => false,
+        16 => true,
+        8 => data.ranks == 0,
+        0 => data.ranks == 0 && data.static_groups.is_empty(),
+        _ => false,
+    };
+    if complete {
+        Ok(data)
+    } else {
+        Err("the file is truncated".to_string())
     }
 }

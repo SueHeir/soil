@@ -3,6 +3,7 @@
 use std::{
     any::{Any, TypeId},
     cell::{Ref, RefCell, RefMut},
+    collections::BTreeMap,
     ops::{Deref, Index, IndexMut},
     panic::{catch_unwind, AssertUnwindSafe},
 };
@@ -336,7 +337,12 @@ pub struct AtomDataRegistry {
     forward_stores: Vec<usize>,
     /// Indices into `stores` with reverse-comm data (`reverse_comm_size() > 0`).
     reverse_stores: Vec<usize>,
+    saved_values: RefCell<SavedValues>,
+    loaded_values: RefCell<Option<SavedValues>>,
 }
+
+/// State of plugins that is not per atom, by plugin name, as a checkpoint holds it.
+pub type SavedValues = BTreeMap<String, Vec<f64>>;
 
 impl Default for AtomDataRegistry {
     fn default() -> Self {
@@ -358,7 +364,32 @@ impl AtomDataRegistry {
             stores: Vec::new(),
             forward_stores: Vec::new(),
             reverse_stores: Vec::new(),
+            saved_values: RefCell::default(),
+            loaded_values: RefCell::default(),
         }
+    }
+
+    /// Sets what the next checkpoint holds for the plugin `name`.
+    pub fn save_values(&self, name: &str, values: &[f64]) {
+        let mut saved = self.saved_values.borrow_mut();
+        let entry = saved.entry(name.to_string()).or_default();
+        entry.clear();
+        entry.extend_from_slice(values);
+    }
+
+    /// Everything set by [`save_values`](Self::save_values).
+    pub fn saved_values(&self) -> SavedValues {
+        self.saved_values.borrow().clone()
+    }
+
+    /// Offers the values of a loaded checkpoint to the plugins; empty for an older checkpoint.
+    pub fn set_loaded_values(&self, values: SavedValues) {
+        *self.loaded_values.borrow_mut() = Some(values);
+    }
+
+    /// The values of the loaded checkpoint; `None` if this run did not load one.
+    pub fn loaded_values(&self) -> Option<SavedValues> {
+        self.loaded_values.borrow().clone()
     }
 
     /// Register an extension against the supplied live core store.

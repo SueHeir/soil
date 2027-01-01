@@ -272,7 +272,7 @@ fn resume(dir: &Path, ranks: i32, format: &str, named: &[String], what: &str) {
     }
 }
 
-/// Changes all files to the layout without the number of ranks, their last field.
+/// Changes all files to the layout without the last fields, the number of ranks and the values.
 fn remove_rank_counts(restart: &Path) {
     for entry in fs::read_dir(restart).unwrap() {
         let path = entry.unwrap().path();
@@ -282,7 +282,10 @@ fn remove_rank_counts(restart: &Path) {
             let (older, _) = text.rsplit_once(",\"ranks\":").unwrap();
             bytes = format!("{older}}}").into_bytes();
         } else {
-            bytes.truncate(bytes.len() - 8);
+            // The values are a map of one entry: "image" with three numbers for each particle.
+            let particles = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
+            let values = 8 + (8 + "image".len()) + (8 + 8 * 3 * particles);
+            bytes.truncate(bytes.len() - values - 8);
         }
         fs::write(&path, bytes).unwrap();
     }

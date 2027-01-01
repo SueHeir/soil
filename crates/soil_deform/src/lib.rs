@@ -15,10 +15,12 @@ use grass_scheduler::prelude::*;
 use serde::Deserialize;
 use soil_core::Neighbor;
 use soil_core::{
-    stage_tables, Atom, CommResource, Config, Domain, ParticleSimScheduleSet, Real,
-    ScheduleSetupSet, StageOverrides,
+    stage_tables, Atom, AtomDataRegistry, CommResource, Config, Domain, ParticleSimScheduleSet,
+    Real, ScheduleSetupSet, StageOverrides,
 };
 use std::fmt;
+
+mod checkpoint;
 
 #[inline]
 fn real_to_f64(x: Real) -> f64 {
@@ -142,6 +144,8 @@ pub struct DeformState {
     pub shear_xy_rate: Option<f64>,
     /// Whether the initial streaming profile `v_x = γ̇·(y - y_center)` has been applied.
     pub shear_initialized: bool,
+    /// Velocity gradient `dv_x/dy` that this step added to the atoms, for bodies made of atoms.
+    pub shear_added: f64,
     /// Whether atom positions are affinely remapped on box changes.
     pub remap: bool,
     /// Elapsed timesteps in the current stage.
@@ -162,6 +166,14 @@ struct ShearHistory {
     /// Apply only the difference from the last shear rate, even after stages without shear.
     last_rate: Option<f64>,
     tilt_at_start: Option<f64>,
+    /// Lower and upper bounds that the config gives the box.
+    config_box: Option<[[f64; 3]; 2]>,
+    /// Timestep and number of steps of the current stage.
+    stage: [f64; 2],
+    /// Whether the checkpoint of a resumed run has been considered.
+    resumed: bool,
+    /// Whether the box has been deformed, also before a restart.
+    deformed: bool,
 }
 
 /// Plugin registering `[deform]` box deformation and Lees–Edwards shear systems.
@@ -217,6 +229,7 @@ fn install_deform(app: &mut App) {
         axes: [None, None, None],
         shear_xy_rate: None,
         shear_initialized: false,
+        shear_added: 0.0,
         remap: true,
         step: 0,
         initialized: false,
@@ -422,6 +435,8 @@ fn setup_deform(
     let config: DeformConfig = stage_overrides.section("deform");
     let (axes, shear_xy_rate) = validate_deform_config(&config, &domain, comm.size())
         .expect("DeformPlugin validated every declared stage before the scheduler started");
+    let bounds = [domain.boundaries_low, domain.boundaries_high];
+    shear.config_box.get_or_insert(bounds);
     if state.initialized {
         shear.tilt_at_start = Some(domain.tilt[0]);
         if shear_xy_rate.is_none() {
@@ -441,6 +456,7 @@ fn setup_deform(
     }
     state.initialized = true;
     state.step = 0;
+    shear.stage = [0.0; 2];
 
     if comm.rank() == 0 && state.has_any() {
         for (dim, axis) in state.axes.iter().enumerate() {
@@ -482,6 +498,7 @@ fn setup_deform(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_deform(
     mut atoms: ResMut<Atom>,
     mut domain: ResMut<Domain>,
@@ -490,23 +507,43 @@ fn apply_deform(
     mut neighbor: ResMut<Neighbor>,
     run_state: Option<Res<soil_core::RunState>>,
     scheduler_manager: Option<Res<SchedulerManager>>,
+    registry: Option<Res<AtomDataRegistry>>,
 ) {
+    let dt = atoms.dt;
+    let length = current_stage_total_steps(run_state.as_deref(), scheduler_manager.as_deref());
+    if let (false, Some(registry)) = (shear.resumed, &registry) {
+        let length = *length.as_ref().unwrap_or(&0);
+        let resumed = checkpoint::resume(registry, &mut state, &mut shear, &mut domain, dt, length);
+        if let Some(message) = resumed {
+            neighbor.last_build_pos.clear();
+            // Printed once, since only runs on one rank deform the box.
+            println!("{message}");
+        }
+    }
+    shear.resumed = true;
+    state.shear_added = 0.0;
+    shear.deformed |= state.has_any();
     if !state.initialized || !state.has_any() {
+        // A run that is killed in a pause must also keep what came before.
+        if let (true, Some(registry)) = (shear.deformed, &registry) {
+            checkpoint::save(registry, &state, &shear, &domain);
+        }
         return;
     }
 
     state.step += 1;
-    let dt = atoms.dt;
     let step = state.step;
     let nlocal = atoms.nlocal() as usize;
     let atoms = &mut *atoms;
 
-    let total_steps = if needs_stage_total_steps(&state) {
-        current_stage_total_steps(run_state.as_deref(), scheduler_manager.as_deref())
-            .expect("DeformPlugin validated the declared run stages before the scheduler started")
+    let total_steps = if shear.stage[1] > 0.0 {
+        shear.stage[1] as usize
+    } else if needs_stage_total_steps(&state) {
+        length.expect("DeformPlugin validated the declared run stages before the scheduler started")
     } else {
-        0
+        length.unwrap_or(0)
     };
+    shear.stage = [dt, total_steps as f64];
 
     let mut box_changed = false;
 
@@ -559,6 +596,7 @@ fn apply_deform(
                     vel[0] += (delta * (real_to_f64(pos[1]) - yc)) as Real;
                 }
                 shear.last_rate = Some(rate);
+                state.shear_added = delta;
             }
             state.shear_initialized = true;
         }
@@ -578,6 +616,9 @@ fn apply_deform(
         // box expansion or tilt changes can run past `bin_total_cells`.
         domain.bounds_changed = true;
         neighbor.last_build_pos.clear();
+    }
+    if let Some(registry) = registry {
+        checkpoint::save(&registry, &state, &shear, &domain);
     }
 }
 
@@ -760,6 +801,7 @@ x = { style = "erate" }
             remap: true,
             shear_xy_rate: None,
             shear_initialized: false,
+            shear_added: 0.0,
             step: 0,
             initialized: true,
         };
@@ -798,6 +840,7 @@ x = { style = "erate" }
             remap: true,
             shear_xy_rate: None,
             shear_initialized: false,
+            shear_added: 0.0,
             step: 0,
             initialized: true,
         };
@@ -833,6 +876,7 @@ x = { style = "erate" }
             remap: true,
             shear_xy_rate: None,
             shear_initialized: false,
+            shear_added: 0.0,
             step: 0,
             initialized: true,
         };
@@ -872,6 +916,7 @@ x = { style = "erate" }
             remap: true,
             shear_xy_rate: None,
             shear_initialized: false,
+            shear_added: 0.0,
             step: 0,
             initialized: true,
         };
@@ -921,6 +966,7 @@ x = { style = "erate" }
             remap: true,
             shear_xy_rate: None,
             shear_initialized: false,
+            shear_added: 0.0,
             step: 0,
             initialized: true,
         };
@@ -977,6 +1023,7 @@ x = { style = "erate" }
             remap: true,
             shear_xy_rate: None,
             shear_initialized: false,
+            shear_added: 0.0,
             step: 0,
             initialized: true,
         };
@@ -1020,6 +1067,7 @@ x = { style = "erate" }
             remap: false,
             shear_xy_rate: None,
             shear_initialized: false,
+            shear_added: 0.0,
             step: 0,
             initialized: true,
         };
@@ -1058,6 +1106,7 @@ x = { style = "erate" }
             remap: true,
             shear_xy_rate: None,
             shear_initialized: false,
+            shear_added: 0.0,
             step: 0,
             initialized: true,
         };
@@ -1092,6 +1141,7 @@ x = { style = "erate" }
             remap: true,
             shear_xy_rate: None,
             shear_initialized: false,
+            shear_added: 0.0,
             step: 0,
             initialized: true,
         };

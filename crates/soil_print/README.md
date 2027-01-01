@@ -66,6 +66,8 @@ Steps count from 0. A file is named after the last step done, and the resumed ru
 
 The contact cutoff, halo and neighbor bins are computed again from the atoms of the restart file, so the log of a resumed run shows them twice. The config need not insert any atoms.
 
+A checkpoint also holds the periodic image flags and, with `soil_deform`, the present box, the shear rate and tilt, and how far the stage has come. If the first stage of the resumed run has the same `deform` table and timestep as the interrupted one, it continues that stage, so `steps` is the number of steps left, or more to make the stage longer; otherwise it starts the stage anew from the saved box and tilt. A box size that the config changes stays as configured, and the stage then starts anew. One line of the log says which of the two happened, with the step, the box and the tilt. A stage that a program ended early looks like an interrupted one: if the next stage has the same `deform` table, a run resumed between them continues the first one, so an `erate` still refers to the box size at the start of that one. Older checkpoints do not hold this. They are refused if the first stage shears the box, because the shear may already have begun, and are otherwise read as before. A shear that follows a first stage without `deform` is not refused: resume an older file that way only if no shear had begun.
+
 ### Groups across a restart
 
 The `[[group]]` list may change between writing and reading a restart file. Static region groups (`dynamic = false`) are matched by name and definition (types and region), not by position in the list:
